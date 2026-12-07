@@ -1058,6 +1058,10 @@ fn emit_forms(
 thread_local! {
     /// How many branches the last [`widen`] on this thread took wave-wide, for tests.
     pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many rounds (structure, lowering) the last [`widen`] on this thread made, for tests.
+    pub(super) static WIDEN_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// [`widen`] without its guess of the inner branches ([`inner_lane_branches`]), for tests.
+    pub(super) static NO_GUESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -1089,6 +1093,13 @@ fn widen(
 /// [`widen`], with the branches of `initial_wide` wide from the first round on. `first`: the
 /// caller's structure, IO and resources of `p` (`structure(p)`, no branch wide), taken for the
 /// first round when it has none wide rather than made again.
+///
+/// Each round is a structure pass and a lowering of the whole program, and a branch on a lane
+/// mask inside one taken wave-wide often turns per-lane only once that one is wide (the lanes
+/// outside its mask run there now): the rounds would widen the branches around a need one
+/// ring at a time. So the first stuck round also widens those inner branches
+/// ([`inner_lane_branches`]), as a guess: kept if the round it makes translates, else
+/// dropped, and that round made again without them, as without the guess.
 fn widen_with(
     c: &Container,
     native: &NativeProgram,
@@ -1116,7 +1127,14 @@ fn widen_with(
     };
     // (a first round with no branch wide is `structure(p)`: the caller's, when it has it)
     let mut first = first.filter(|_| !per_lane_resources && wide.is_empty());
+    // (the inner branches guessed on the first stuck round, on trial in the next one)
+    let mut may_guess = guess_allowed();
+    let mut guessed: Vec<usize> = Vec::new();
+    #[cfg(test)]
+    WIDEN_ROUNDS.set(0);
     loop {
+        #[cfg(test)]
+        WIDEN_ROUNDS.set(WIDEN_ROUNDS.get() + 1);
         let (made_st, made_io, tracked);
         let (st, io, res) = match first.take() {
             Some(f) => f,
@@ -1141,6 +1159,14 @@ fn widen_with(
         let stuck = matches!(&r, Err(ShaderError::Unsupported { what, .. })
                 if lower::needs_every_lane(what) || *what == lower::LANE_MASK && !needs.is_empty())
             || matches!(&r, Ok((_, Some(64)))) && !needs.is_empty();
+        if !guessed.is_empty() {
+            let trial = std::mem::take(&mut guessed);
+            if stuck || r.is_err() {
+                // (the guess did not make it translate: this round again without it)
+                wide.retain(|b| !trial.contains(b));
+                continue;
+            }
+        }
         if !stuck {
             // The console-wave form ([`lower::with_made`]) gives every thread the console
             // wave's scalars only if none written where some lanes run is read where the
@@ -1159,9 +1185,10 @@ fn widen_with(
             WIDENED.set(wide.len());
             return r;
         }
-        let more: Vec<usize> = lower::branches_around_of(p, st, res, &needs)
-            .unwrap_or_default()
-            .into_iter()
+        let around = lower::branches_around_of(p, st, res, &needs).unwrap_or_default();
+        let more: Vec<usize> = around
+            .iter()
+            .copied()
             .filter(|b| !wide.contains(b))
             .collect();
         if more.is_empty() {
@@ -1169,8 +1196,112 @@ fn widen_with(
             WIDENED.set(wide.len());
             return r;
         }
+        if std::mem::take(&mut may_guess) {
+            guessed = inner_lane_branches(p, st, &around, &needs);
+            guessed.retain(|b| !wide.contains(b));
+        }
         wide.extend(more);
+        wide.extend(guessed.iter().copied());
     }
+}
+
+/// Whether [`widen_with`] guesses the inner branches: always, but in tests that ask it not to
+/// ([`NO_GUESS`]).
+fn guess_allowed() -> bool {
+    #[cfg(test)]
+    if NO_GUESS.get() {
+        return false;
+    }
+    true
+}
+
+/// The branches on a lane mask (`s_cbranch_execz`, `execnz`, `vccz`, `vccnz`) inside the
+/// region of a branch of `around` (per-lane branches of `st` about to be taken wave-wide,
+/// [`lower::lane_regions`]) whose own region in `p`'s control flow (the blocks reached from
+/// the branch before its immediate post-dominator) holds a block of `needs`: those that
+/// [`widen_with`]'s later rounds may find per-lane, one ring at a time.
+fn inner_lane_branches(
+    p: &ir::Program,
+    st: &structure::Structured,
+    around: &[usize],
+    needs: &[usize],
+) -> Vec<usize> {
+    let regions = lower::lane_regions(st).unwrap_or_default();
+    let inside = |d: usize| {
+        regions
+            .iter()
+            .any(|(a, r)| around.contains(a) && r.get(d).copied().unwrap_or(false))
+    };
+    let lane_mask = |d: usize| {
+        matches!(p.blocks[d].exit, ir::Exit::Branch { .. })
+            && matches!(
+                p.blocks[d].insts.last().map(|i| i.name()),
+                Some("s_cbranch_execz" | "s_cbranch_execnz" | "s_cbranch_vccz" | "s_cbranch_vccnz")
+            )
+    };
+    let candidates: Vec<usize> = (0..p.blocks.len())
+        .filter(|&d| !around.contains(&d) && lane_mask(d) && inside(d))
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    // post-dominator sets (bit `x` of row `b`: `x` post-dominates `b`), the exits' their own
+    let n = p.blocks.len();
+    let words = n.div_ceil(64);
+    let mut pdom = vec![u64::MAX; n * words];
+    for b in 0..n {
+        if p.blocks[b].exit.successors().is_empty() {
+            let row = &mut pdom[b * words..(b + 1) * words];
+            row.fill(0);
+            row[b / 64] |= 1 << (b % 64);
+        }
+    }
+    let mut row = vec![0u64; words];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..n).rev() {
+            let succ = p.blocks[b].exit.successors();
+            if succ.is_empty() {
+                continue;
+            }
+            row.fill(u64::MAX);
+            for &s in succ.iter() {
+                for (w, x) in row.iter_mut().enumerate() {
+                    *x &= pdom[s * words + w];
+                }
+            }
+            row[b / 64] |= 1 << (b % 64);
+            if row[..] != pdom[b * words..(b + 1) * words] {
+                pdom[b * words..(b + 1) * words].copy_from_slice(&row);
+                changed = true;
+            }
+        }
+    }
+    let post = |b: usize, x: usize| pdom[b * words + x / 64] >> (x % 64) & 1 == 1;
+    candidates
+        .into_iter()
+        .filter(|&d| {
+            // the immediate post-dominator: the strict one every other strict one post-dominates
+            let strict: Vec<usize> = (0..n).filter(|&x| x != d && post(d, x)).collect();
+            let ipdom = strict
+                .iter()
+                .copied()
+                .find(|&x| strict.iter().all(|&y| y == x || post(x, y)));
+            let mut seen = vec![false; n];
+            let mut stack: Vec<usize> = p.blocks[d].exit.successors().iter().copied().collect();
+            while let Some(b) = stack.pop() {
+                if Some(b) == ipdom || b == d || std::mem::replace(&mut seen[b], true) {
+                    continue;
+                }
+                if needs.contains(&b) {
+                    return true;
+                }
+                stack.extend(p.blocks[b].exit.successors().iter().copied());
+            }
+            false
+        })
+        .collect()
 }
 
 /// The bits of a corner's vertex index in a mesh primitive export. The hardware's export
