@@ -755,10 +755,18 @@ mod tests {
 
     #[test]
     fn concurrent_shown_seqlock_stress() {
+        // Alternates `slots[0]`/`slots[1]` between Layout A (`[0b,4b)+[8b,12b)`)
+        // and Layout B (`[6b,10b)`): torn A.start+B.end matches `[4b,6b)`/`[2b,8b)`,
+        // while `[8b,10b)` migrates between `slots[1]` and `slots[0]`.
         let (views, cache, done, start) = (RwLock::new(Views::new()), ShownCache::new(), AtomicBool::new(false), Barrier::new(5));
-        let (pinned_base, pinned_len) = (0x20_0000_0000usize, 8 * ALIAS_BLOCK);
-        { let mut v = views.write().unwrap(); v.insert_view(pinned_base, pinned_len, 1, 0); cache.publish(&v.spans); }
-        let check = |at: usize| cache.try_contains(at, at + 1).unwrap_or_else(|| views.read().unwrap().contains_span(at, at + 1));
+        let (base, b) = (0x20_0000_0000usize, ALIAS_BLOCK);
+        {
+            let mut v = views.write().unwrap();
+            v.insert_view(base, 4 * b, 1, 0);
+            v.insert_view(base + 8 * b, 4 * b, 1, (8 * b) as u64);
+            cache.publish(&v.spans);
+        }
+        let check = |at: usize, len: usize| cache.try_contains(at, at + len).unwrap_or_else(|| views.read().unwrap().contains_span(at, at + len));
         std::thread::scope(|s| {
             for r in 0..4usize {
                 let (done, start, check) = (&done, &start, &check);
@@ -766,19 +774,33 @@ mod tests {
                     start.wait();
                     for i in 0usize.. {
                         if done.load(Acquire) { break; }
-                        assert!(check(pinned_base + ((i + r * 997) % pinned_len)));
-                        assert!(!check(0x70_0000_0000usize + (i & 0xFFF)));
+                        let off = (i + r * 997) & 0xFFF;
+                        assert!(!check(base + 4 * b + off, 2 * b - off), "torn snapshot matched gap");
+                        assert!(!check(base + 2 * b, 6 * b), "torn snapshot bridged gap");
+                        assert!(check(base + 8 * b + off, 2 * b - off), "torn snapshot missed migrating span");
                     }
                 });
             }
             let (views, cache, done, start) = (&views, &cache, &done, &start);
             s.spawn(move || {
                 start.wait();
-                for round in 0..400usize {
+                for round in 0..2_000usize {
                     let mut v = views.write().unwrap();
-                    let base = 0x30_0000_0000 + (round % 80) * 2 * ALIAS_BLOCK;
-                    let sc = if round % 3 == 0 { v.remove_views(base, ALIAS_BLOCK).1 } else { v.insert_view(base, ALIAS_BLOCK, 2, (round * ALIAS_BLOCK) as u64).0 };
-                    if sc { cache.publish(&v.spans); }
+                    v.remove_views(base, 12 * b);
+                    if round & 1 == 0 {
+                        v.insert_view(base + 6 * b, 4 * b, 1, (6 * b) as u64);
+                    } else {
+                        v.insert_view(base, 4 * b, 1, 0);
+                        v.insert_view(base + 8 * b, 4 * b, 1, (8 * b) as u64);
+                    }
+                    if round.is_multiple_of(64) {
+                        let overflow = (round / 64) & 1 == 0;
+                        for k in 0..(SHOWN_INLINE + 6) {
+                            let at = 0x30_0000_0000 + k * 2 * b;
+                            if overflow { v.insert_view(at, b, 2, (k * b) as u64); } else { v.remove_views(at, b); }
+                        }
+                    }
+                    cache.publish(&v.spans);
                 }
                 done.store(true, Release);
             });
@@ -817,10 +839,7 @@ mod tests {
             t.elapsed()
         };
         let old_shown = run_8t(&|at, len| old_lock.lock().unwrap().shown(at, len));
-        let new_shown = run_8t(&|at, len| {
-            let end = at + len.max(1);
-            new_cache.try_contains(at, end).unwrap_or_else(|| new_lock.read().unwrap().contains_span(at, end))
-        });
+        let new_shown = run_8t(&|at, len| new_cache.try_contains(at, at + len.max(1)).unwrap_or_else(|| new_lock.read().unwrap().contains_span(at, at + len.max(1))));
         let run_map = |f: &mut dyn FnMut(usize, u64, usize)| -> Duration {
             let t = Instant::now();
             for chunk in 0..50usize {
@@ -843,8 +862,7 @@ mod tests {
             if notify { v.aliases_of_range(base, pages * ALIAS_BLOCK, 64, |a| { std::hint::black_box(a); }); }
         });
         eprintln!(
-            "shown() 8T x 500k (1500 views / 6 GiB): old={:.2} ms -> new={:.2} ms ({:.2}x)\n\
-             map_joined 50x64 growth (3200 steps): old={:.2} ms -> new={:.2} ms ({:.2}x)",
+            "shown() 8T x 500k: old={:.2} ms -> new={:.2} ms ({:.2}x); map_joined 50x64: old={:.2} ms -> new={:.2} ms ({:.2}x)",
             old_shown.as_secs_f64() * 1e3, new_shown.as_secs_f64() * 1e3, old_shown.as_secs_f64() / new_shown.as_secs_f64(),
             old_map.as_secs_f64() * 1e3, new_map.as_secs_f64() * 1e3, old_map.as_secs_f64() / new_map.as_secs_f64(),
         );
