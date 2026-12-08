@@ -2038,6 +2038,21 @@ mod gpu {
         assert_eq!((guess.2, none.2), (5, 4), "rounds");
     }
 
+    /// [`three_rings`] with the passes of the round that tries the guess refusing it (as a
+    /// structure pass would a guessed branch whose lane conditions grow too large): the guess
+    /// is dropped, that round made again without it, and the widening goes on as it would
+    /// have: a round more, the same translation.
+    #[test]
+    fn widening_drops_a_guess_whose_round_the_passes_refuse() {
+        use super::super::REFUSE_TRIAL;
+        let refuse = REFUSE_TRIAL.replace(true);
+        let [guess, none] = with_and_without_guess(&three_rings());
+        REFUSE_TRIAL.set(refuse);
+        assert!(guess.0 == none.0, "the same translation");
+        assert_eq!((guess.1, none.1), (3, 3), "the three skips wide");
+        assert_eq!((guess.2, none.2), (4, 3), "rounds");
+    }
+
     /// [`per_lane_skip`] where the skip is not taken wave-wide (the form after the retry
     /// failed): each lane's own descriptor, a non-uniform handle, and still a translation.
     #[test]

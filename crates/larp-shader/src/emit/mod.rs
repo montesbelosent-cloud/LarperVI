@@ -1062,6 +1062,9 @@ thread_local! {
     pub(super) static WIDEN_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// [`widen`] without its guess of the inner branches ([`inner_lane_branches`]), for tests.
     pub(super) static NO_GUESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`widen`] with the passes of the round that tries its guess refusing that round, as a
+    /// structure pass would a guessed branch whose lane conditions grow too large, for tests.
+    pub(super) static REFUSE_TRIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -1098,8 +1101,9 @@ fn widen(
 /// mask inside one taken wave-wide often turns per-lane only once that one is wide (the lanes
 /// outside its mask run there now): the rounds would widen the branches around a need one
 /// ring at a time. So the first stuck round also widens those inner branches
-/// ([`inner_lane_branches`]), as a guess: kept if the round it makes translates, else
-/// dropped, and that round made again without them, as without the guess.
+/// ([`inner_lane_branches`]), as a guess: kept if the round it makes translates, else (stuck,
+/// refused by the lowering or by the structure, IO or resource passes before it) dropped, and
+/// that round made again without them, as without the guess.
 fn widen_with(
     c: &Container,
     native: &NativeProgram,
@@ -1139,14 +1143,36 @@ fn widen_with(
         let (st, io, res) = match first.take() {
             Some(f) => f,
             None => {
-                made_st = structure::structure_wide(p, &wide)?;
-                made_io = io::raise(p, native)?;
-                let res = match &per_lane {
-                    Some(res) => res,
-                    None => {
-                        tracked = resource::track(p, &native.layout, native.stage, Some(&made_st))?;
-                        &tracked
+                let made = structure::structure_wide(p, &wide).and_then(|st| {
+                    let raised = io::raise(p, native)?;
+                    let tracked = match per_lane {
+                        Some(_) => None,
+                        None => Some(resource::track(p, &native.layout, native.stage, Some(&st))?),
+                    };
+                    Ok((st, raised, tracked))
+                });
+                #[cfg(test)]
+                let made = if REFUSE_TRIAL.get() && !guessed.is_empty() {
+                    Err(ShaderError::Isa {
+                        offset: 0,
+                        reason: "a guess refused, for tests",
+                    })
+                } else {
+                    made
+                };
+                (made_st, made_io, tracked) = match made {
+                    Ok(made) => made,
+                    Err(_) if !guessed.is_empty() => {
+                        // (the passes refused the round with the guess: again without it)
+                        let trial = std::mem::take(&mut guessed);
+                        wide.retain(|b| !trial.contains(b));
+                        continue;
                     }
+                    Err(e) => return Err(e),
+                };
+                let res = match (&per_lane, &tracked) {
+                    (Some(res), _) | (None, Some(res)) => res,
+                    (None, None) => unreachable!("tracked when there is no per-lane form"),
                 };
                 (&made_st, &made_io, res)
             }
@@ -1283,6 +1309,8 @@ fn inner_lane_branches(
         .into_iter()
         .filter(|&d| {
             // the immediate post-dominator: the strict one every other strict one post-dominates
+            // (none for a block with no path to an exit, which keeps the full set: its walk is
+            // bounded by `seen` alone and can only guess more, which the trial round covers)
             let strict: Vec<usize> = (0..n).filter(|&x| x != d && post(d, x)).collect();
             let ipdom = strict
                 .iter()
