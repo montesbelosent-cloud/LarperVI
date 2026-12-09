@@ -864,6 +864,82 @@ mod gpu {
         assert!(ran > 0, "no SM 6.6 device");
     }
 
+    fn integer_median_words(signed: bool, sources: [u16; 3]) -> [u32; 2] {
+        let opcode = if signed { 0x158 } else { 0x159 };
+        let [a, b, c] = sources.map(u32::from);
+        [0x35 << 26 | opcode << 16, a | b << 9 | c << 18]
+    }
+
+    #[test]
+    fn integer_median_with_one_extreme_matches_the_median_of_three() {
+        let cases = [
+            [0, u32::MAX, 0x8000_0000, 0], [0x7fff_ffff, 0x8000_0000, 1, 0],
+            [5, 5, 3, 0], [3, 5, 5, 0], [5, 3, 5, 0], [u32::MAX; 4],
+        ];
+        for signed in [false, true] {
+            let (floor, ceiling) = if signed { (i32::MIN as u32, i32::MAX as u32) } else { (0, u32::MAX) };
+            for wave64 in [false, true] {
+                for (slot, literal) in [
+                    (0, None), (1, Some(11)), (0, Some(floor)), (1, Some(floor)), (2, Some(floor)),
+                    (0, Some(ceiling)), (1, Some(ceiling)), (2, Some(ceiling)),
+                ] {
+                    let mut sources = [vgpr(1), vgpr(2), vgpr(3)];
+                    if literal.is_some() {
+                        sources[slot] = 255; // VOP3 literal follows the instruction.
+                    }
+                    let mut body = integer_median_words(signed, sources).to_vec();
+                    body.extend(literal);
+                    let shader = build_cs_with(&body, false, [1, 1, 1], wave64, false);
+                    run_cases(&shader, &cases, |backend, [a, b, c, _], got| {
+                        let mut values = [a, b, c];
+                        if let Some(k) = literal {
+                            values[slot] = k;
+                        }
+                        values.sort_by_key(|&v| if signed { i64::from(v as i32) } else { i64::from(v) });
+                        assert_eq!(got, values[1], "{backend} signed={signed} sources={sources:?} wave64={wave64}");
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn integer_median_folds_constant_bounds_in_every_position() {
+        let cases = [0x8000_0000, u32::MAX, 0, 3, 4, 5, 0x7fff_ffff].map(|x| [x, 0, 0, 0]);
+        let (x, four, minus_one) = (vgpr(1), 132, 193);
+        for wave64 in [false, true] {
+            for signed in [false, true] {
+                for sources in [
+                    [x, four, minus_one], [x, minus_one, four], [four, x, minus_one],
+                    [minus_one, x, four], [four, minus_one, x], [minus_one, four, x],
+                ] {
+                    let body = integer_median_words(signed, sources);
+                    let shader = build_cs_with(&body, false, [1, 1, 1], wave64, false);
+                    run_cases(&shader, &cases, |backend, [value, ..], got| {
+                        let want = if signed { (value as i32).clamp(-1, 4) as u32 } else { value.max(4) };
+                        assert_eq!(got, want, "{backend} signed={signed} sources={sources:?} wave64={wave64}");
+                    });
+                }
+                for (sources, expected) in [
+                    ([four, x, four], 4), ([four, minus_one, four], 4),
+                    ([four, minus_one, 128], if signed { 0 } else { 4 }),
+                ] {
+                    let body = integer_median_words(signed, sources);
+                    let shader = build_cs_with(&body, false, [1, 1, 1], wave64, false);
+                    run_cases(&shader, &cases, |backend, _, got| {
+                        assert_eq!(got, expected, "{backend} signed={signed} sources={sources:?} wave64={wave64}");
+                    });
+                }
+                let body = integer_median_words(signed, [x, 128, minus_one]);
+                let shader = build_cs_with(&body, false, [1, 1, 1], wave64, false);
+                run_cases(&shader, &cases, |backend, [value, ..], got| {
+                    let expected = if signed { (value as i32).clamp(-1, 0) as u32 } else { value };
+                    assert_eq!(got, expected, "{backend} signed={signed} wave64={wave64}");
+                });
+            }
+        }
+    }
+
     /// Codes of the normalized formats sampled below: every code of up to
     /// 10 bits; for 16 bits a stride, the RX 6700 XT's division misses
     /// (257, 261, ...) and the ends.
