@@ -155,6 +155,40 @@ pub fn loop_limit() -> u32 {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_LOOP_BUDGET: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_loop_budget(budget: Option<u32>) -> Option<u32> {
+    TEST_LOOP_BUDGET.replace(budget)
+}
+
+/// One total loop-pass budget for all loops in one shader invocation.
+/// `LARP_SHADER_LOOP_BUDGET` accepts a positive decimal or `0x` hexadecimal value;
+/// unset, invalid, or zero leaves the existing per-loop limits unchanged.
+pub fn loop_budget() -> Option<u32> {
+    #[cfg(test)]
+    if let Some(budget) = TEST_LOOP_BUDGET.get() {
+        return Some(budget);
+    }
+    static BUDGET: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        parse_loop_budget(std::env::var("LARP_SHADER_LOOP_BUDGET").ok().as_deref())
+    })
+}
+
+/// `LARP_SHADER_LOOP_BUDGET`'s value; `None` disables the total budget.
+fn parse_loop_budget(value: Option<&str>) -> Option<u32> {
+    let value = value?.trim();
+    let parsed = match value.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+        None => value.parse().ok()?,
+    };
+    (parsed > 0).then_some(parsed)
+}
+
 /// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so:
 /// with the `diagnostics` feature and `LARP_LOOP_REPORT` set (not `0`),
 /// the back edge that stops it stores the program's hash and the loop
@@ -220,6 +254,31 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
     match parsed {
         Some(n) if n > 0 => n,
         _ => lower::LOOP_LIMIT,
+    }
+}
+
+#[cfg(test)]
+mod loop_budget_tests {
+    use super::parse_loop_budget;
+
+    #[test]
+    fn accepts_positive_decimal_and_hex_budgets() {
+        assert_eq!(parse_loop_budget(Some("65536")), Some(65_536));
+        assert_eq!(parse_loop_budget(Some(" 0x10000 ")), Some(65_536));
+    }
+
+    #[test]
+    fn invalid_or_zero_budget_disables_the_override() {
+        for value in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("0x0"),
+            Some("nope"),
+            Some("0X10"),
+        ] {
+            assert_eq!(parse_loop_budget(value), None, "{value:?}");
+        }
     }
 }
 

@@ -109,7 +109,7 @@ pub(crate) enum V {
     Inst(u32),
 }
 
-/// A global variable declaration (thread-group shared memory).
+/// A global variable declaration (thread-group shared memory or internal state).
 struct Global {
     name: String,
     ty: Ty,
@@ -118,6 +118,10 @@ struct Global {
     space: u32,
     /// An internal constant with this initialiser (a constant table).
     init: Option<u32>,
+    /// With `init`: a mutable, invocation-private variable rather than a constant table.
+    mutable: bool,
+    /// A single scalar state shared by the two console lanes in a lane-paired host thread.
+    lane_pair_shared: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1591,6 +1595,8 @@ impl Module {
             ptr,
             space,
             init: None,
+            mutable: false,
+            lane_pair_shared: false,
         });
         V::Global(self.globals.len() as u32 - 1)
     }
@@ -1604,6 +1610,27 @@ impl Module {
         let g = self.global(name, ty, 0);
         if let V::Global(n) = g {
             self.globals[n as usize].init = Some(i);
+        }
+        g
+    }
+
+    /// An internal mutable global initialised with `init`, in address space 0.
+    /// DXIL treats this form as per-invocation storage (HLSL's `static`).
+    pub fn private_global(&mut self, name: &str, init: V) -> V {
+        let g = self.constant_global(name, init);
+        if let V::Global(n) = g {
+            self.globals[n as usize].mutable = true;
+        }
+        g
+    }
+
+    /// An invocation-private scalar shared by the two console lanes carried by one host
+    /// thread in lane-pairing mode. Use only for pair-wide state updated in uniform control
+    /// flow; stores from per-lane regions are rejected by the pairing pass.
+    pub(super) fn private_lane_pair_global(&mut self, name: &str, init: V) -> V {
+        let g = self.private_global(name, init);
+        if let V::Global(n) = g {
+            self.globals[n as usize].lane_pair_shared = true;
         }
         g
     }
@@ -2041,7 +2068,7 @@ impl Module {
             // + 1, linkage (external 0, internal 3), log2 alignment + 1,
             // section]
             let (constant, init, linkage) = match g.init {
-                Some(i) => (1, first_const + u64::from(i) + 1, 3),
+                Some(i) => (u64::from(!g.mutable), first_const + u64::from(i) + 1, 3),
                 None => (0, 0, 0),
             };
             w.record(

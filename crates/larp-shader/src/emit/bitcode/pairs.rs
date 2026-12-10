@@ -289,12 +289,38 @@ impl Module {
             }
         }
 
-        // what the rewrite cannot carry
+        // One invocation-private loop budget may be shared by the two console lanes carried
+        // by a host thread: a loop here is taken by the whole wave, so the pair's count is
+        // each lane's. All other mutable state remains unsupported.
+        let mut lane_pair_shared_global = None;
+        for (i, global) in self.globals.iter().enumerate() {
+            if global.lane_pair_shared {
+                if !global.mutable
+                    || global.space != 0
+                    || global.init.is_none()
+                    || lane_pair_shared_global.replace(i as u32).is_some()
+                {
+                    return Err(MEMORY);
+                }
+            }
+        }
         let mut ballots: HashSet<u32> = HashSet::new();
         for &b in &rpo {
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 let inst = &self.insts[i as usize];
-                if matches!(inst.op, Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..)) {
+                let shared_budget_store = matches!(
+                    &inst.op,
+                    Op::Store(V::Global(global), _) if Some(*global) == lane_pair_shared_global
+                );
+                // The shared counter is sound only when both console lanes take the store, with
+                // a value they agree on: the thread then stores it once (`Pairing::inst`).
+                let lane_value = matches!(inst.op, Op::Store(_, V::Inst(x)) if var[x as usize]);
+                if shared_budget_store && (head[b].is_some() || lane_value) {
+                    return Err(MEMORY);
+                }
+                if (matches!(inst.op, Op::Store(..)) && !shared_budget_store)
+                    || matches!(inst.op, Op::AtomicRmw(..) | Op::CmpXchg(..))
+                {
                     return Err(MEMORY);
                 }
                 let Some(code) = self.dx_code(i) else { continue };
@@ -689,10 +715,13 @@ impl Pairing<'_> {
         if let (Some(code @ WAVE_IS_FIRST_LANE..=WAVE_PREFIX_OP), Op::Call(f, args)) = (code, &inst.op) {
             return self.wave_op(i, code, *f, args, inst.ty, out);
         }
+        // (the pair's shared loop budget: one store of the value both lanes agree on)
+        let shared = matches!(&inst.op, Op::Store(V::Global(g), _)
+            if self.m.globals[*g as usize].lane_pair_shared);
         let (mut a, mut b) = (inst.op.clone(), inst.op);
         map_operands(&mut a, |v| *v = self.at(*v, 0));
         map_operands(&mut b, |v| *v = self.at(*v, 1));
-        let twice = self.m.effect(i) || {
+        let twice = self.m.effect(i) && !shared || {
             let mut differ = false;
             let mut second = Vec::new();
             for_each_operand(&b, |v| second.push(v));
@@ -825,5 +854,86 @@ impl Pairing<'_> {
             _ => return Err(NOT_KNOWN),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod private_global_tests {
+    use super::super::{Module, Op, Term, V};
+
+    fn module_with_private_store(name: &str, lane_pair_shared: bool) -> Module {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let block = m.new_block();
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let state = if lane_pair_shared {
+            m.private_lane_pair_global(name, zero)
+        } else {
+            m.private_global(name, zero)
+        };
+        m.store(block, state, one);
+        let _ = m.load(block, state);
+        m.terminate(block, Term::Ret);
+        m
+    }
+
+    #[test]
+    fn loop_budget_private_global_can_be_carried_by_lane_pairing() {
+        let mut m = module_with_private_store("loop_budget", true);
+        m.pair_lanes(None)
+            .expect("lane pairing must carry the shared invocation-private loop budget");
+        let budget = m
+            .globals
+            .iter()
+            .position(|global| global.name == "loop_budget")
+            .expect("loop budget global survives pairing") as u32;
+        assert_eq!(
+            m.insts
+                .iter()
+                .filter(
+                    |inst| matches!(&inst.op, Op::Store(V::Global(global), _) if *global == budget),
+                )
+                .count(),
+            1,
+            "the paired module must retain the shared loop-budget store"
+        );
+    }
+
+    #[test]
+    fn other_mutable_invocation_state_prevents_lane_pairing() {
+        let mut m = module_with_private_store("other_state", false);
+        assert_eq!(m.pair_lanes(None), Err(super::MEMORY));
+    }
+
+    #[test]
+    fn duplicate_loop_budget_globals_prevent_lane_pairing() {
+        let mut m = module_with_private_store("loop_budget", true);
+        let zero = m.i32(0);
+        let _duplicate = m.private_lane_pair_global("loop_budget", zero);
+        assert_eq!(m.pair_lanes(None), Err(super::MEMORY));
+    }
+
+    #[test]
+    fn shared_loop_budget_of_a_lane_value_prevents_lane_pairing() {
+        // The two lanes would store different values to the one counter.
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let block = m.new_block();
+        let i32t = m.int(32);
+        let f = m.dx_func("waveGetLaneIndex", super::super::Attr::ReadOnly, i32t, &[]);
+        let code = m.i32(super::WAVE_LANE_INDEX as u32);
+        let lane = m.call(block, V::Func(f), vec![code]);
+        let zero = m.i32(0);
+        let budget = m.private_lane_pair_global("loop_budget", zero);
+        m.store(block, budget, lane);
+        m.terminate(block, Term::Ret);
+        assert_eq!(m.pair_lanes(None), Err(super::MEMORY));
     }
 }
