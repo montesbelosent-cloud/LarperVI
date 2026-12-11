@@ -261,6 +261,17 @@ pub fn w32_barrier_opt() -> bool {
     *ON.get_or_init(|| parse_bool_switch(std::env::var("LARP_W32_BARRIER_OPT").ok().as_deref(), false))
 }
 
+/// Opt-in DXIL fast-math flags (`fast` = `0x1F`) on floating-point binary ops
+/// (`fadd`/`fsub`/`fmul`/`fdiv`/`frem`, except explicitly precise ops such as
+/// `f16_bits_rne`'s binade rounding add). Without fast-math flags, DXIL drivers
+/// and `dxil-spirv` mark every float op `NoContraction` (`precise`), blocking
+/// FMA contraction, hardware `rcp` for `1.0 / x`, and register live-range
+/// reduction.
+pub fn fast_math() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_switch(std::env::var("LARP_FAST_MATH").ok().as_deref(), false))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

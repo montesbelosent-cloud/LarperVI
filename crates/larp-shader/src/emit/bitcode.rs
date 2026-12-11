@@ -238,6 +238,9 @@ enum Op {
 struct Inst {
     ty: Ty,
     op: Op,
+    /// When true, this float binary op must stay flagless/precise (no fast-math
+    /// flags in bitcode) even under `LARP_FAST_MATH=1` (e.g. `f16_bits_rne`).
+    precise: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1678,7 +1681,7 @@ impl Module {
 
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
         let i = self.insts.len() as u32;
-        self.insts.push(Inst { ty, op });
+        self.insts.push(Inst { ty, op, precise: false });
         // Terminators are kept apart, so a block can still grow at its end.
         self.blocks[block].body.push(i);
         V::Inst(i)
@@ -1687,6 +1690,13 @@ impl Module {
     pub fn bin(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
         let ty = self.type_of(a);
         self.push(block, ty, Op::Bin(op, a, b))
+    }
+    pub fn bin_precise(&mut self, block: usize, op: Bin, a: V, b: V) -> V {
+        let v = self.bin(block, op, a, b);
+        if let V::Inst(i) = v {
+            self.insts[i as usize].precise = true;
+        }
+        v
     }
     pub fn cast(&mut self, block: usize, op: Cast, v: V, to: Ty) -> V {
         self.push(block, to, Op::Cast(op, v))
@@ -1722,6 +1732,7 @@ impl Module {
         self.insts.push(Inst {
             ty,
             op: Op::Phi(Vec::new()),
+            precise: false,
         });
         self.blocks[block].phis.push(i);
         V::Inst(i)
@@ -2693,7 +2704,19 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        let is_fp = matches!(
+                            self.types[inst.ty.0 as usize],
+                            TypeDef::Float | TypeDef::Half | TypeDef::Double
+                        );
+                        let is_fp_op = matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv);
+                        if is_fp && is_fp_op && !inst.precise && super::fast_math() {
+                            // LLVM 3.7 FastMathFlags: UnsafeAlgebra|NoNaNs|NoInfs|NoSignedZeros|AllowReciprocal (0x1F = `fast`)
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, 0x1F]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),

@@ -484,8 +484,12 @@ impl Module {
 
     /// A new instruction at the end of `out`.
     fn make(&mut self, out: &mut Vec<u32>, ty: Ty, op: Op) -> V {
+        self.make_with(out, ty, op, false)
+    }
+
+    fn make_with(&mut self, out: &mut Vec<u32>, ty: Ty, op: Op, precise: bool) -> V {
         let i = self.insts.len() as u32;
-        self.insts.push(Inst { ty, op });
+        self.insts.push(Inst { ty, op, precise });
         out.push(i);
         V::Inst(i)
     }
@@ -636,7 +640,7 @@ impl Pairing<'_> {
                 }
                 let inst = self.m.insts[i as usize].clone();
                 let mut body = std::mem::take(&mut self.m.blocks[cx].body);
-                local.insert(i, self.m.make(&mut body, inst.ty, inst.op));
+                local.insert(i, self.m.make_with(&mut body, inst.ty, inst.op, inst.precise));
                 self.m.blocks[cx].body = body;
             }
         }
@@ -735,7 +739,7 @@ impl Pairing<'_> {
         self.m.insts[i as usize].op = a;
         out.push(i);
         if twice {
-            let second = self.m.make(out, inst.ty, b);
+            let second = self.m.make_with(out, inst.ty, b, inst.precise);
             self.map.insert(i, [V::Inst(i), second]);
         }
         Ok(())

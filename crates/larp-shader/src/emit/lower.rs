@@ -8284,7 +8284,7 @@ impl<'a> Lower<'a> {
         let (af, cf) = (self.as_float(ac), self.as_float(cb));
         // This add must stay a plain, flagless fadd: fast-math flags or a
         // (a + C) - C fold would break the exact rounding below.
-        let s = self.s.m.bin(c, Bin::Add, af, cf);
+        let s = self.s.m.bin_precise(c, Bin::Add, af, cf);
         let s = self.as_int(s);
         let step = k(self, F16_RNE_STEP);
         let h = self.s.m.bin(c, Bin::Mul, n, step);
