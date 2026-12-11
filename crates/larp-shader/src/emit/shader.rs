@@ -367,6 +367,9 @@ pub(crate) struct Shader {
     pub wave_size: Option<u32>,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
+    /// True when the entire `lds_dwords == 2` allocation was added solely by M1's
+    /// thread-0 `(out_v, out_p)` broadcast slot (the title shader itself uses 0 LDS).
+    pub m1_synthetic_lds: bool,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -455,6 +458,7 @@ impl Shader {
             threads: None,
             wave_size: None,
             lds_dwords: 0,
+            m1_synthetic_lds: false,
             lds: None,
             main,
             entry,
@@ -893,7 +897,12 @@ impl Shader {
         let Some(mesh) = self.mesh else {
             return false;
         };
-        if mesh.topology != 2 || self.lds_dwords != 0 || self.lds.is_some() {
+        let allow_dyn = super::mesh_wave32_dyn();
+        let synthetic_lds = allow_dyn && self.m1_synthetic_lds && self.lds_dwords == 2;
+        if mesh.topology != 2 {
+            return false;
+        }
+        if !synthetic_lds && (self.lds_dwords != 0 || self.lds.is_some()) {
             return false;
         }
         if self.wave_size.is_some_and(|w| w != 32) {
@@ -906,8 +915,13 @@ impl Shader {
             return false;
         }
         let passes = threads / 32;
-        if self.m.fold_mesh_wave32(passes, self.t.i32) {
+        if self.m.fold_mesh_wave32(passes, self.t.i32, allow_dyn, synthetic_lds) {
             self.threads = Some([32, 1, 1]);
+            if synthetic_lds {
+                self.lds_dwords = 0;
+                self.lds = None;
+                self.m1_synthetic_lds = false;
+            }
             #[cfg(test)]
             MESH_FOLDS.set(MESH_FOLDS.get() + 1);
             true
@@ -956,7 +970,26 @@ impl Shader {
         }
         // After the clean-up passes and before the metadata and PSV0, which
         // name the group size the fold may change.
-        self.try_fold_mesh_wave32();
+        if self.try_fold_mesh_wave32() && passes != 0 {
+            // Re-run module clean-up after dynamic mesh folding so cloned `tid = 0`
+            // prologue math constant-folds away, dead pre-LDS broadcasts disappear,
+            // and shader feature flags stay exact.
+            self.m.optimise(passes);
+            let used = self.m.usage();
+            for (flag, used) in [
+                (flags::WAVE_OPS, used.wave_ops),
+                (flags::INT64, used.int64),
+                (flags::NATIVE_LOW_PRECISION | flags::LOW_PRECISION_PRESENT, used.native_low_precision),
+                (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
+                (flags::RESOURCE_HEAP, used.heap_views),
+                (flags::SAMPLER_HEAP, used.heap_samplers),
+                (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+            ] {
+                if !used {
+                    self.flags &= !flag;
+                }
+            }
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {

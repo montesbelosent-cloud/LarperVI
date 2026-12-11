@@ -6012,6 +6012,9 @@ impl<'a> Lower<'a> {
             if let Some(plan) = &mesh_alloc
                 && let Some(slot) = plan.lds_slot
             {
+                if s.lds_dwords == 0 && slot == 0 {
+                    s.m1_synthetic_lds = true;
+                }
                 s.lds_dwords = slot + 2;
             }
         }
@@ -8556,10 +8559,28 @@ impl<'a> Lower<'a> {
     /// starting at `off[4:0]` from `a`, sign-extended when `signed` (0 when
     /// `width[4:0] == 0`; arithmetic/logical shift by `off[4:0]` when
     /// `width[4:0] + off[4:0] >= 32`). Bit-exact with RDNA2 `v_bfe_u32/i32`.
+    /// For trivial constant ranges (`w == 0`, unsigned `off == 0`, or `off + w >= 32`),
+    /// emits transparent `And` / `LShr` / `AShr` so `opt.rs` bit-pack folding sees through it.
     fn bfe_op(&mut self, a: V, off: V, width: V, signed: bool) -> V {
+        let c = self.cur;
+        if let (Some(ok), Some(wk)) = (self.s.m.int_value(off), self.s.m.int_value(width)) {
+            let o = (ok as u32) & 31;
+            let w = (wk as u32) & 31;
+            if w == 0 {
+                return self.s.m.i32(0);
+            }
+            if !signed && o == 0 {
+                let m = self.s.m.i32((1u32 << w) - 1);
+                return self.s.m.bin(c, Bin::And, a, m);
+            }
+            if o + w >= 32 {
+                let sh = self.s.m.i32(o);
+                return self.s.m.bin(c, if signed { Bin::AShr } else { Bin::LShr }, a, sh);
+            }
+        }
         let op = if signed { 51 } else { 52 };
         self.s
-            .op(self.cur, "tertiary.i32", Attr::ReadNone, self.s.t.i32, op, &[width, off, a])
+            .op(c, "tertiary.i32", Attr::ReadNone, self.s.t.i32, op, &[width, off, a])
     }
 
     /// Whether an f32 value is NaN, tested in integer arithmetic so host
@@ -19652,6 +19673,7 @@ impl<'a> Lower<'a> {
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
         self.s.m.terminate(a, Term::Ret);
+        self.s.m.loop_abort_block = Some(a);
         self.abort = Some(a);
         a
     }

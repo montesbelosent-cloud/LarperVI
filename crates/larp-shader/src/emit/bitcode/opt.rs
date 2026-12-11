@@ -2120,6 +2120,17 @@ impl Module {
                     0
                 }
             }
+            Op::Call(f, ref args)
+                if self.funcs[f as usize].name == "dx.op.tertiary.i32"
+                    && args.first().and_then(|&a| self.int_value(a)) == Some(52) =>
+            {
+                if let Some(wk) = args.get(1).and_then(|&a| self.int_value(a)) {
+                    let w = (wk as u32) & 31;
+                    if w == 0 { all } else { all & !mask(w.min(bits)) }
+                } else {
+                    0
+                }
+            }
             _ => 0,
         }
     }
@@ -2979,6 +2990,46 @@ impl Module {
                         self.insts[i as usize].op = Op::Cast(Cast::FpExt, h);
                         *changed = true;
                         return self.simplify(i, changed);
+                    }
+                    return None;
+                }
+                // dx.op.tertiary.i32(51=Ibfe / 52=Ubfe, width, off, a):
+                // constant-fold compile-time extracts and cancel Ubfe(w, o, x << o) -> x & ((1<<w)-1).
+                if self.funcs[f as usize].name == "dx.op.tertiary.i32"
+                    && args.len() == 4
+                    && let Some((_, code @ (51 | 52))) = self.int_k(args[0])
+                {
+                    let (wv, ov, av) = (args[1], args[2], args[3]);
+                    if let (Some((_, wk)), Some((_, ok))) = (self.int_k(wv), self.int_k(ov)) {
+                        let w = (wk as u32) & 31;
+                        let o = (ok as u32) & 31;
+                        if w == 0 {
+                            return Some(self.k(ty, 32, 0));
+                        }
+                        if let Some((_, ak)) = self.int_k(av) {
+                            let a = ak as u32;
+                            let r = if o + w >= 32 {
+                                if code == 51 { ((a as i32) >> o) as u32 } else { a >> o }
+                            } else if code == 51 {
+                                (((a << (32 - w - o)) as i32) >> (32 - w)) as u32
+                            } else {
+                                (a >> o) & ((1u32 << w) - 1)
+                            };
+                            return Some(self.k(ty, 32, u64::from(r)));
+                        }
+                        if code == 52
+                            && o + w <= 32
+                            && let V::Inst(sh_id) = av
+                            && let Op::Bin(Bin::Shl, x, sh_amt) = self.insts[sh_id as usize].op
+                            && self.int_k(sh_amt).is_some_and(|(_, s)| (s as u32) == o)
+                        {
+                            let m = self.k(ty, 32, u64::from((1u32 << w) - 1));
+                            self.insts[i as usize].op = Op::Bin(Bin::And, x, m);
+                            *changed = true;
+                            return self.simplify(i, changed);
+                        }
+                    } else if self.int_k(av).is_some_and(|(_, a)| a as u32 == 0) {
+                        return Some(self.k(ty, 32, 0));
                     }
                     return None;
                 }

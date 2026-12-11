@@ -272,6 +272,20 @@ pub fn fast_math() -> bool {
     *ON.get_or_init(|| parse_bool_switch(std::env::var("LARP_FAST_MATH").ok().as_deref(), false))
 }
 
+/// Opt-in dynamic-count mesh shader Wave32 folding (`LARP_MESH_WAVE32_DYN=1`):
+/// extends `fold_mesh_wave32` to dynamic `setMeshOutputCounts` mesh shaders
+/// (both group-uniform and M1 thread-0 broadcast via 2-dword LDS + barrier),
+/// removing the synthetic LDS/barrier, collapsing thread-0's count cone before
+/// the single-warp loop, and capping passes to `ceil(max(out_v, out_p) / 32)`
+/// when all exports are indexed by `flat`.
+pub fn mesh_wave32_dyn() -> bool {
+    if !host_uses_wave32() {
+        return false;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_switch(std::env::var("LARP_MESH_WAVE32_DYN").ok().as_deref(), false))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
