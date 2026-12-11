@@ -16286,6 +16286,7 @@ impl<'a> Lower<'a> {
             return Some(self.s.m.bin(c, Bin::Xor, inv, yes));
         }
         None
+    }
 
     /// Recognizes the standard console RDNA 2 software IEEE `fdiv` sequence ending at
     /// `v_div_fixup_f32(q1, den, num)`:
