@@ -1136,6 +1136,23 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     // resource on the host. A texture of the layer's own (an object at a
     // loaded handle) or a depth texture's colour twin is retained on the
     // host list until reset so the host resource outlives any title release.
+    if b.kind == 2
+        && !b.first.is_null()
+        && let Some((_, Some(twin))) = crate::resource::host_side(b.first)
+        && twin.enhanced
+    {
+        #[cfg(feature = "diagnostics")]
+        let _ = crate::resource::twin_resource(b.first);
+        list.holds_twin(&twin);
+        twin.note_uav();
+        // Enhanced-barrier twin: emit scoped Enhanced Texture barriers
+        // rather than mixing legacy ResourceBarrier on it.
+        crate::barriers::record_twin_uav(list, &twin.colour.texture);
+        if let Some(plane) = &twin.plane {
+            crate::barriers::record_twin_uav(list, &plane.texture);
+        }
+        return None;
+    }
     let resolve = |r: This, prefer_twin: bool| -> Option<
         LegacyBarrierHost<
             std::sync::Arc<crate::resource::Twin>,
@@ -1148,6 +1165,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
         {
             #[cfg(feature = "diagnostics")]
             let _ = crate::resource::twin_resource(r);
+            twin.note_uav();
             return Some(LegacyBarrierHost::Twin(
                 twin.colour.texture.as_raw().cast_const().cast(),
                 twin,
