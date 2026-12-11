@@ -2040,7 +2040,6 @@ impl Shadow {
     }
 
     /// Whether the copy is a window of memory in no known buffer.
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn window(&self) -> bool {
         self.window
     }

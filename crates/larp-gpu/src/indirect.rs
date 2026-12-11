@@ -10,13 +10,13 @@
 //!
 //! Each clamp of a recording writes a place of the list's scratch buffer
 //! of its own (`HostList::indirect_slot`), which stays in the common state
-//! as the host copies do: what orders the record's write before the
-//! clamp's read is the title's barrier to execute-indirect, widened to the
-//! clamp's compute read (`crate::barriers` `Read::widen`), and the clamp's
-//! write before the fetch one global barrier after it
-//! (`crate::barriers::Wait::ClampAfter`). The budget's words are touched
-//! by atomics only (in the source below), between clamps unordered. The
-//! executions that read the scratch record no barrier of their own.
+//! as the host copies do: a targeted buffer barrier on the source argument
+//! buffer orders any prior write before the clamp's compute read
+//! (`crate::barriers::clamp_before`), and one global barrier after the clamp
+//! orders its write before the fetch (`crate::barriers::Wait::ClampAfter`).
+//! The budget's words are touched by atomics only (in the source below),
+//! between clamps unordered. The executions that read the scratch record no
+//! barrier of their own.
 //!
 //! When a count buffer is given, threads at or past `min(max, count)` return
 //! immediately without charging the list's budget or reading uninitialized
@@ -34,7 +34,7 @@
 //! one-dimensional mesh dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
@@ -364,7 +364,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
             None,
             s!("main"),
             s!("cs_5_1"),
-            0,
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
             0,
             &mut code,
             Some(&mut errors),
@@ -469,6 +469,7 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
     let (c, budget) = (clamp()?, list.budget()?);
     let bytes = u64::from(SPLIT) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
+    crate::barriers::clamp_before(list, src.0);
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
 }
 
@@ -619,11 +620,11 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
 /// program [`bounded`] exempts, one group of the clamp's pipeline that reads
 /// the record and notes in the list's budget words whether a dimension
 /// passes [`PART`] (word 7) and the largest x (word 8). It writes no record
-/// and charges no budget: no barrier after it. The title's barrier that
-/// orders the clamp's read of a record (`crate::barriers` `Read::widen`)
-/// orders it. Replaces the list's compute root signature and pipeline
-/// (callers bind theirs after). False, with nothing recorded, if the
-/// record or the clamp is not there.
+/// and charges no budget: no barrier after it. A targeted buffer barrier
+/// (`crate::barriers::clamp_before`) orders its compute read of `src`.
+/// Replaces the list's compute root signature and pipeline (callers bind
+/// theirs after). False, with nothing recorded, if the record or the clamp
+/// is not there.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), tag: u32) -> bool {
     let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
@@ -637,6 +638,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     if !src_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
         return false;
     }
+    crate::barriers::clamp_before(list, src);
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
     let constants = [2u32, 12, 1, args_offset, CHECK, tag];
     // SAFETY: an open list; our root signature and pipeline; the record's
@@ -667,9 +669,8 @@ pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
 
 /// The clamp into `list`'s scratch buffer `dst` from `at` bytes on, a place
 /// no earlier clamp of the recording wrote (`HostList::indirect_slot`):
-/// the scratch stays common, nothing orders the clamp's write after earlier
-/// work (the title's barrier, widened, orders the record it reads), and one
-/// global barrier orders it before the fetch.
+/// the scratch stays common, `crate::barriers::clamp_before` ordered the
+/// record it reads, and one global barrier orders its write before the fetch.
 #[allow(clippy::too_many_arguments)]
 fn clamp_into_at(
     list: &HostList,
@@ -790,7 +791,7 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
 #[cfg(test)]
 mod clamp_shader_tests {
     use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
     use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -819,7 +820,7 @@ mod clamp_shader_tests {
                 None,
                 s!("main"),
                 s!("cs_5_1"),
-                0,
+                D3DCOMPILE_OPTIMIZATION_LEVEL3,
                 0,
                 &mut code,
                 Some(&mut errors),

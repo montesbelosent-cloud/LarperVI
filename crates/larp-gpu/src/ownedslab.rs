@@ -115,47 +115,110 @@ struct Slabs<H> {
 }
 
 impl<H: Clone> Slabs<H> {
-    /// A heap and an offset in it, never placed before, for a buffer of
-    /// `size` bytes, made by `make` if the last does not hold it; `None`
-    /// for a copy to commit on its own.
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        if size == 0 || size > LARGEST {
-            return None;
-        }
-        let bytes = size.next_multiple_of(ALIGN);
+    /// Tries to place `bytes` (already aligned to [`ALIGN`]) in the current heap without making a
+    /// new one.
+    fn try_fit(&mut self, bytes: u64) -> Option<(H, u64, Placed)> {
         let counts = self.counts;
-        if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
-        {
-            n.next = end;
-            counts.live.fetch_add(bytes, Relaxed);
-            let placed = Placed {
-                book: n.book.clone(),
-                bytes,
-            };
-            return Some((n.heap.clone(), at, placed));
-        }
-        // The last heap is let go here: the copies in it hold it.
-        self.now = None;
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
-            return None;
-        }
-        let heap = make()?;
+        let n = self.now.as_mut()?;
+        let (at, end) = fit(n.next, bytes)?;
+        n.next = end;
+        counts.live.fetch_add(bytes, Relaxed);
+        let placed = Placed {
+            book: n.book.clone(),
+            bytes,
+        };
+        Some((n.heap.clone(), at, placed))
+    }
+
+    /// Installs a freshly made `heap` and places `bytes` at offset 0, returning any displaced
+    /// current heap so the caller can drop it outside the mutex.
+    fn install(&mut self, heap: H, bytes: u64) -> Option<((H, u64, Placed), Option<Now<H>>)> {
+        let counts = self.counts;
+        let (at, end) = fit(0, bytes)?;
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book { counts });
-        let (at, end) = fit(0, bytes)?;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
             bytes,
         };
-        self.now = Some(Now {
+        let old = self.now.replace(Now {
             heap: heap.clone(),
             next: end,
             book,
         });
-        Some((heap, at, placed))
+        Some(((heap, at, placed), old))
     }
+
+    /// A heap and an offset in it, never placed before, for a buffer of
+    /// `size` bytes, made by `make` if the last does not hold it; `None`
+    /// for a copy to commit on its own.
+    #[cfg(test)]
+    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+        if size == 0 || size > LARGEST {
+            return None;
+        }
+        let bytes = size.next_multiple_of(ALIGN);
+        if let Some(hit) = self.try_fit(bytes) {
+            return Some(hit);
+        }
+        // The last heap is let go here: the copies in it hold it.
+        self.now = None;
+        let counts = self.counts;
+        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+            return None;
+        }
+        let heap = make()?;
+        self.install(heap, bytes).map(|(hit, _)| hit)
+    }
+}
+
+/// Places a copy of `size` bytes in `slabs`, releasing the mutex across `make` (`device.CreateHeap`)
+/// and across any retired/unused heap drop so concurrent recording threads are never stalled by a
+/// 16 MiB kernel heap creation.
+fn place_in<H: Clone>(
+    slabs: &Mutex<Slabs<H>>,
+    size: u64,
+    make: impl FnOnce() -> Option<H>,
+) -> Option<(H, u64, Placed)> {
+    if size == 0 || size > LARGEST {
+        return None;
+    }
+    let bytes = size.next_multiple_of(ALIGN);
+    let (counts, dropped_old) = {
+        let mut s = slabs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = s.try_fit(bytes) {
+            return Some(hit);
+        }
+        // Let go of the full/non-fitting heap outside the lock so `counts.kept` drops
+        // immediately if its copies are already gone, and `Release` runs unlocked.
+        (s.counts, s.now.take())
+    };
+    drop(dropped_old);
+    if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        return None;
+    }
+    let mut heap = Some(make()?);
+    let (result, replaced) = {
+        let mut s = slabs.lock().unwrap_or_else(|e| e.into_inner());
+        // Another thread may have installed a fresh heap while we were in `CreateHeap`:
+        // reuse it if it fits our copy and drop our extra heap outside the lock.
+        if let Some(hit) = s.try_fit(bytes) {
+            (Some(hit), None)
+        } else if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+            (None, None)
+        } else if let Some(h) = heap.take() {
+            match s.install(h, bytes) {
+                Some((hit, old)) => (Some(hit), old),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        }
+    };
+    drop(replaced);
+    drop(heap);
+    result
 }
 
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
@@ -167,10 +230,7 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    SLABS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .place(size, make)
+    place_in(&SLABS, size, make)
 }
 
 fn make() -> Option<ID3D12Heap> {
@@ -324,5 +384,53 @@ mod tests {
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
         );
+    }
+
+    #[test]
+    fn slabs_mutex_is_released_across_heap_creation() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+        });
+        let placed = place_in(&slabs, ALIGN, || {
+            assert!(
+                slabs.try_lock().is_ok(),
+                "SLABS mutex must not be held during CreateHeap"
+            );
+            Some(42)
+        })
+        .unwrap();
+        assert_eq!((placed.0, placed.1), (42, 0));
+        assert_eq!(c.live.load(Relaxed), ALIGN);
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+        drop(placed);
+        slabs.lock().unwrap().now = None;
+        assert_eq!(c.live.load(Relaxed), 0);
+        assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn concurrent_heap_creation_reuses_winner_without_double_counting_kept() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs::<u32> {
+            counts: c,
+            now: None,
+        });
+        let mut winner_placed = None;
+        let loser_placed = place_in(&slabs, ALIGN, || {
+            // Simulate a second thread racing to create and install heap #100 while
+            // this thread is unlocked inside CreateHeap.
+            winner_placed = place_in(&slabs, ALIGN, || Some(100));
+            Some(200)
+        })
+        .unwrap();
+        let winner_placed = winner_placed.unwrap();
+        // Both placements land in heap #100 at disjoint 64 KiB offsets, and heap #200
+        // is dropped without adding to `kept`.
+        assert_eq!((winner_placed.0, winner_placed.1), (100, 0));
+        assert_eq!((loser_placed.0, loser_placed.1), (100, ALIGN));
+        assert_eq!(c.live.load(Relaxed), 2 * ALIGN);
+        assert_eq!(c.kept.load(Relaxed), HEAP);
     }
 }
