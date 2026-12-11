@@ -32,6 +32,7 @@
 //! `insertq` with immediates is not emulated past its first execution at a
 //! site: it becomes a call to native code ([`insertq_thunk`]).
 
+mod clzero_thunk;
 mod insertq_thunk;
 
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
@@ -682,6 +683,7 @@ static REPLACING: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 pub(crate) fn configure() {
     insertq_thunk::configure();
+    clzero_thunk::configure();
     use std::arch::x86_64::__cpuid;
     // CPUID 8000_0001h ECX bit 29: MONITORX and MWAITX; the extended leaf is
     // read only when the processor says it has it.
@@ -736,8 +738,12 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         if retry_undecoded(PATCHING.load(Relaxed), replacing, WAIT_SITES.find(rip)) {
             return -1;
         }
-        // An `insertq` this thread faulted on became a call meanwhile: run it.
-        return if insertq_thunk::resumes(rip) { -1 } else { 0 };
+        // An `insertq` or `clzero` loop this thread faulted on became a call meanwhile: run it.
+        return if insertq_thunk::resumes(rip) || clzero_thunk::resumes(rip) {
+            -1
+        } else {
+            0
+        };
     };
     // SAFETY: forwarded from the caller.
     if !unsafe { apply(ctx, op, decoded.next) } {
@@ -803,6 +809,8 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             unsafe { std::ptr::write_bytes(line as *mut u8, 0, LINE as usize) };
         }
         Op::ZeroLoop { limit } => {
+            // SAFETY: the loop the processor ran, ending at `next`.
+            unsafe { clzero_thunk::patch(ctx.Rip, next, limit) };
             let Some(limit) = gpr(ctx, limit).map(|r| *r) else {
                 return false;
             };
