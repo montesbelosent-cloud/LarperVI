@@ -91,7 +91,7 @@ static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
         .unwrap_or(DEFAULT_CAMERA_SENS)
 });
 
-thread_local! {
+larp_core::fast_tls! {
     /// Calls of `look_pull` under way on this thread: `(real_ret, block)`.
     static LOOK_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
 }

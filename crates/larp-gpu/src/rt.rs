@@ -2542,7 +2542,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
 }
 
-thread_local! {
+larp_core::fast_tls! {
     /// Host copies the jobs being made read, with the title range: brought up to date on the
     /// list the jobs are recorded on.
     static COPIES: std::cell::RefCell<Vec<(Arc<crate::shadow::Shadow>, u64, u64)>> =

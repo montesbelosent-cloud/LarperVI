@@ -635,7 +635,7 @@ impl Answers {
 }
 
 #[cfg(windows)]
-thread_local! {
+larp_core::fast_tls! {
     static REGIONS: std::cell::Cell<Regions> = const { std::cell::Cell::new(Regions::EMPTY) };
     static ANSWERS: std::cell::Cell<Answers> = const { std::cell::Cell::new(Answers::EMPTY) };
 }

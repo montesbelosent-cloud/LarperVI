@@ -632,7 +632,7 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
         return read(buffer, size, count, stream);
     }
     const CHUNK: usize = 1 << 20;
-    thread_local! {
+    larp_core::fast_tls! {
         static BESIDE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let cap = total.min(CHUNK);

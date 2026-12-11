@@ -1030,7 +1030,7 @@ struct Submitter {
 static SUBMITTERS: Mutex<Vec<(u32, Submitter)>> = Mutex::new(Vec::new());
 static RECORDERS: Mutex<Vec<(u32, u64, u64)>> = Mutex::new(Vec::new());
 
-thread_local! {
+larp_core::fast_tls! {
     /// This thread's last submission: when it returned ([`now_us`]) and the
     /// thread's processor time then (user, kernel).
     static LEFT: std::cell::Cell<Option<(u64, u64, u64)>> = const { std::cell::Cell::new(None) };
@@ -1563,7 +1563,7 @@ pub(crate) fn log(frames: f64) {
     crate::askwhy::report(frames);
 }
 
-thread_local! {
+larp_core::fast_tls! {
     /// The thread is one of ours ([`own_thread`]).
     static OWN_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

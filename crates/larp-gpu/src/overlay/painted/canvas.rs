@@ -171,7 +171,7 @@ fn tabular(weight: i32, wide: &[u16]) -> bool {
         && !wide.iter().any(|u| (0xD800..0xE000).contains(u))
 }
 
-thread_local! {
+larp_core::fast_tls! {
     static GDI: RefCell<Option<Gdi>> = const { RefCell::new(None) };
 }
 

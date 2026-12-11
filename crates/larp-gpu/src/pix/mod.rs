@@ -217,7 +217,7 @@ pub(crate) fn log_timing_marker(source: &str, opcode: u8) {
 
 const INLINE_UTF16_INPUT_BYTES: usize = 128;
 
-thread_local! {
+larp_core::fast_tls! {
     static UTF16_SCRATCH: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -388,7 +388,7 @@ mod tests {
         const ROUNDS: usize = 9;
         const ITERATIONS: usize = 100_000;
         let text = black_box("draw:pixel:0123456789abcdef:0000000000000000");
-        thread_local! {
+        larp_core::fast_tls! {
             static REUSED_SCRATCH: std::cell::RefCell<Vec<u16>> = const {
                 std::cell::RefCell::new(Vec::new())
             };

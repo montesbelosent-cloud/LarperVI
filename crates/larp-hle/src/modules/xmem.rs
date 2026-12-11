@@ -1259,7 +1259,7 @@ pub extern "system" fn XMemMapPhysicalPages(
 }
 
 #[cfg(feature = "diagnostics")]
-thread_local! {
+larp_core::fast_tls! {
     /// Whether the thread is in `XMemMapPhysicalPagesScatter`.
     static IN_SCATTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

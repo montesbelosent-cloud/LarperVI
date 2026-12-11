@@ -58,7 +58,7 @@ pub(crate) const CLASS_SHIFT: u32 = 16;
 /// The entry's index in the table.
 pub(crate) const INDEX: u32 = 0xFFFF;
 
-thread_local! {
+larp_core::fast_tls! {
     /// The thread's last fill no bind has taken: the table's address and
     /// its layout (0: none).
     static NOTE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
@@ -390,7 +390,7 @@ struct Local {
     adds: Cell<u32>,
 }
 
-thread_local! {
+larp_core::fast_tls! {
     static LOCAL: Local = const { Local { counts: [const { Cell::new(0) }; COUNTS], adds: Cell::new(0) } };
 }
 

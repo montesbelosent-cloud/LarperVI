@@ -182,7 +182,7 @@ mod stats {
     pub(super) static ALIASES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     /// The longest call since the last report, microseconds, and its kind.
     pub(super) static LONGEST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-    thread_local! {
+    larp_core::fast_tls! {
         /// The thread's phase and since when.
         pub(super) static NOW: std::cell::Cell<(u8, Option<std::time::Instant>)> = const { std::cell::Cell::new((0, None)) };
     }

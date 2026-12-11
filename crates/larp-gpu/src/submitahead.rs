@@ -83,7 +83,7 @@ static RAN: Condvar = Condvar::new();
 static PUSHED: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicU64 = AtomicU64::new(0);
 
-thread_local! {
+larp_core::fast_tls! {
     /// True on the `larp-submit-ahead` worker thread.
     static WORKER: Cell<bool> = const { Cell::new(false) };
 }

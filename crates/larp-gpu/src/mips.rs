@@ -2307,7 +2307,7 @@ struct Unsent {
 // read under the handles' lock.
 unsafe impl Send for Unsent {}
 
-thread_local! {
+larp_core::fast_tls! {
     /// The loaded textures handed out on this thread since its last place
     /// ended ([`placed_pages`]): handle, memory, bytes.
     static NOTES: std::cell::RefCell<Vec<(u64, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -2639,7 +2639,7 @@ static ARENA_SEEN: Mutex<BTreeSet<(bool, [u32; 14])>> = Mutex::new(BTreeSet::new
 /// no more).
 const ARENA_NOTED: usize = 256;
 
-thread_local! {
+larp_core::fast_tls! {
     /// The arena textures not in a placed chunk made on this thread since
     /// its last place ended ([`arena_texture`]): address, view, description.
     static ARENA_NOTES: std::cell::RefCell<VecDeque<(u64, bool, [u32; 14])>> =

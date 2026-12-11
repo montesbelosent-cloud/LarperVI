@@ -2820,7 +2820,7 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     slot.saturating_sub(margin)
 }
 
-thread_local! {
+larp_core::fast_tls! {
     /// Whether this thread is the pacer's (its Present calls are counted apart).
     static PACING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

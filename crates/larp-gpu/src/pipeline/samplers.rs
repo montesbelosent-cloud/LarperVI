@@ -154,7 +154,7 @@ fn encode(places: &[(u32, Option<u128>)]) -> Vec<u8> {
     name
 }
 
-thread_local! {
+larp_core::fast_tls! {
     /// A name [`places`] made on this thread since [`take_run_own`] holds
     /// this run's own number.
     static RUN_OWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

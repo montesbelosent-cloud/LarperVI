@@ -1975,7 +1975,7 @@ struct Mine {
 
 static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
 
-thread_local! {
+larp_core::fast_tls! {
     static MINE: Arc<Mutex<Mine>> = {
         let mine = Arc::new(Mutex::new(Mine {
             slots: Vec::new(),
@@ -2331,7 +2331,7 @@ pub(crate) mod ways {
         adds: Cell<u32>,
     }
 
-    thread_local! {
+    larp_core::fast_tls! {
         static LOCAL: Local = const { Local { counts: [const { Cell::new(0) }; N], adds: Cell::new(0) } };
     }
 

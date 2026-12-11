@@ -210,7 +210,7 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
 }
 
 #[cfg(feature = "diagnostics")]
-thread_local! {
+larp_core::fast_tls! {
     /// The number of the last line this thread added with [`op`].
     static LAST_OP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }

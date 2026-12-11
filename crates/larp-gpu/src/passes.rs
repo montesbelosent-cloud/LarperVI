@@ -210,7 +210,7 @@ fn suspend(list: *mut c_void, kind: usize) {
     });
 }
 
-thread_local! {
+larp_core::fast_tls! {
     /// The cause of the barrier call this thread records next, plus one.
     static BY: Cell<usize> = const { Cell::new(0) };
 }

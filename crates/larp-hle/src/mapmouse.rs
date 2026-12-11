@@ -177,7 +177,7 @@ static WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
 static DRAG_STEP: Mutex<Option<DragStep>> = Mutex::new(None);
 static UI: Mutex<Ui> = Mutex::new(Ui::new());
 
-thread_local! {
+larp_core::fast_tls! {
     /// Calls of the `MapCam` getter under way on this thread: their real return.
     static MAP_CAM_CALLS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }

@@ -100,7 +100,7 @@ struct UnderWay {
     vignettes: Option<[[Dropped; 4]; 2]>,
 }
 
-thread_local! {
+larp_core::fast_tls! {
     static UNDER_WAY: RefCell<UnderWay> = const { RefCell::new(UnderWay { back: 0, values: Vec::new(), vignettes: None }) };
 }
 

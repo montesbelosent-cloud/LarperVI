@@ -1286,7 +1286,7 @@ fn load_config() -> Arc<Bindings> {
     if !STORE_INIT.load(Ordering::Acquire) {
         let _ = store();
     }
-    thread_local! {
+    larp_core::fast_tls! {
         static CACHE: std::cell::RefCell<Option<(u64, Arc<Bindings>)>> = const { std::cell::RefCell::new(None) };
     }
     let rev = CONFIG_REV.load(Ordering::Acquire);
@@ -2192,7 +2192,7 @@ fn owns_window_focus(capture_hwnd: usize, raw_input_hwnd: usize, hwnd: usize) ->
 }
 
 #[cfg(windows)]
-thread_local! {
+larp_core::fast_tls! {
     static THREAD_HIDDEN_BY_HWND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 

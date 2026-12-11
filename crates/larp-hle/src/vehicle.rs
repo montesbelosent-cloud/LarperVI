@@ -164,7 +164,7 @@ pub fn cycle_auto_center() -> AutoCenterMode {
     next
 }
 
-thread_local! {
+larp_core::fast_tls! {
     /// Auto-center updates under way on this thread, bypassed:
     /// `(real_ret, auto_center, heading, pitch)`.
     static AC_CALLS: RefCell<Vec<(u64, u64, f32, f32)>> = const { RefCell::new(Vec::new()) };

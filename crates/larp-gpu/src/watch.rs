@@ -1651,7 +1651,7 @@ pub fn title_memory_view_cut(again: usize) {
     VIEW_CALLS[5].fetch_add(again as u64, Relaxed);
 }
 
-thread_local! {
+larp_core::fast_tls! {
     /// The changes of mapping this thread has under way or waits to make.
     static CHANGING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }

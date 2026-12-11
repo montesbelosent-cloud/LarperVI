@@ -93,7 +93,7 @@ const PATH_NAMES: [&str; PATHS] = [
 /// Buffer views made null since the last line, by path and why.
 static MADE_NULL: [[AtomicU64; REASONS]; PATHS] = [const { [const { AtomicU64::new(0) }; REASONS] }; PATHS];
 
-thread_local! {
+larp_core::fast_tls! {
     /// Why the last placed texture view this thread made reads nothing.
     static MADE: Cell<u8> = const { Cell::new(0) };
     /// The null entries of the stage bind this thread records.

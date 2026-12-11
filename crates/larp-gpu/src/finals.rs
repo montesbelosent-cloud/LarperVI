@@ -927,7 +927,7 @@ pub(crate) enum Reader {
 pub(crate) const READERS: usize = 5;
 
 #[cfg(feature = "diagnostics")]
-thread_local! {
+larp_core::fast_tls! {
     static READING: std::cell::Cell<Reader> = const { std::cell::Cell::new(Reader::Other) };
 }
 
@@ -1102,7 +1102,7 @@ pub(crate) mod check {
     /// The checksum of title memory `[start, end)`, read as a copy reads
     /// it; `None` if a page of it cannot be read.
     fn sum(class: Class, start: usize, end: usize) -> Option<u64> {
-        thread_local! {
+        larp_core::fast_tls! {
             static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         SCRATCH.with(|s| {

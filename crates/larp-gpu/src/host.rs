@@ -63,7 +63,7 @@ struct TargetViews {
     dsvs: ID3D12DescriptorHeap,
 }
 
-thread_local! {
+larp_core::fast_tls! {
     static TARGET_VIEWS: std::cell::OnceCell<TargetViews> = const { std::cell::OnceCell::new() };
 }
 
@@ -370,7 +370,7 @@ enum GuardHookStage {
 }
 
 #[cfg(test)]
-thread_local! {
+larp_core::fast_tls! {
     static ENTER_SUBMIT_GUARD_HOOK: std::cell::Cell<Option<(GuardHookStage, Box<dyn FnOnce()>)>> =
         const { std::cell::Cell::new(None) };
     static RETIRE_ENTRY_HOOK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
@@ -627,7 +627,7 @@ fn mirror_aside(handles: Vec<u64>) {
     MIRRORS_BEGAN.with(|b| b.set(Some(began)));
 }
 
-thread_local! {
+larp_core::fast_tls! {
     /// When the submission's thread handed its drain's slots aside.
     static MIRRORS_BEGAN: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
 }
@@ -1278,7 +1278,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
     if n == 1 {
         return vec![vec![0]];
     }
-    thread_local! {
+    larp_core::fast_tls! {
         static COPY_RUNS_SCRATCH: std::cell::RefCell<(
             Vec<(usize, u64, u64, u32)>,
             Vec<u8>,
@@ -7340,7 +7340,7 @@ enum Planned {
     Wait(usize, usize, usize),
 }
 
-thread_local! {
+larp_core::fast_tls! {
     /// The card copies of the submission the thread prepares, sent in a
     /// list of their own right behind the send-up of host copies' changes
     /// and ahead of the submission's lists ([`Host::card_before`]).
@@ -12226,7 +12226,7 @@ impl Host {
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
         // Reuse the submitting thread's `Batch` capacity across submissions.
-        thread_local! {
+        larp_core::fast_tls! {
             static BATCH_POOL: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
         }
         let mut batch = BATCH_POOL.with(|b| std::mem::take(&mut *b.borrow_mut()));
@@ -12240,7 +12240,7 @@ impl Host {
         // (`crate::watch::ask_once`): per copy, the span of its refreshed
         // ranges.
         {
-            thread_local! {
+            larp_core::fast_tls! {
                 static ASK_SCRATCH: std::cell::RefCell<(FastMap<usize, (usize, usize)>, Vec<(usize, usize)>)> =
                     std::cell::RefCell::new((FastMap::default(), Vec::new()));
             }

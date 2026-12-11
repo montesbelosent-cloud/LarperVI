@@ -3475,7 +3475,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if !texture_at_cache_on() {
         return texture_at_table(address, &key);
     }
-    thread_local! {
+    larp_core::fast_tls! {
         static SEEN: std::cell::RefCell<TextureAtCache> =
             std::cell::RefCell::new(TextureAtCache::new(TEXTURE_AT_TLS_MAX));
     }

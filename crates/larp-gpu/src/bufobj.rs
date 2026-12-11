@@ -1211,7 +1211,7 @@ pub(crate) mod check {
     /// The hash of `object`'s title bytes now; `None` if a page of them
     /// cannot be read.
     fn read(object: &Object) -> Option<u64> {
-        thread_local! {
+        larp_core::fast_tls! {
             static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         SCRATCH.with(|s| {

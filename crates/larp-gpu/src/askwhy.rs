@@ -190,7 +190,7 @@ mod on {
         finals: u64,
     }
 
-    thread_local! {
+    larp_core::fast_tls! {
         static RECORD: RefCell<Record> = RefCell::new(Record::default());
     }
 

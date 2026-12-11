@@ -33,7 +33,7 @@ struct Site {
 
 static SITES: Mutex<Vec<Site>> = Mutex::new(Vec::new());
 
-thread_local! {
+larp_core::fast_tls! {
     /// The calls under way on this thread: site, return address, rcx.
     static UNDER_WAY: RefCell<Vec<(usize, usize, usize)>> = const { RefCell::new(Vec::new()) };
 }
@@ -111,7 +111,7 @@ unsafe fn make_stub_executable(stub: usize, size: usize) -> bool {
 
 // Tests ask this to fail the stub's protect, to check the error path.
 #[cfg(test)]
-thread_local! {
+larp_core::fast_tls! {
     static FAIL_STUB_PROTECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

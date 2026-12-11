@@ -26,7 +26,7 @@ use crate::crash::{MAX_FRAMES, locate, unwind_copy};
 const COPY_BYTES: usize = 512 << 10;
 const COPY_SLACK: usize = 64 << 10;
 
-thread_local! {
+larp_core::fast_tls! {
     /// A walking thread's copy of the stack it walks, made before any suspend.
     static COPY: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0; COPY_BYTES + COPY_SLACK]);
 }

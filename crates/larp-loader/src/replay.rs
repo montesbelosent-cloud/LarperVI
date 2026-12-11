@@ -58,7 +58,7 @@ static ADDED_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Calls that were run again (diagnostics).
 static REPLAYED: AtomicUsize = AtomicUsize::new(0);
 
-thread_local! {
+larp_core::fast_tls! {
     /// Detoured functions under way on this thread with the flag 0, and the
     /// index byte the thread had before its first added run.
     static DEPTH: Cell<u32> = const { Cell::new(0) };

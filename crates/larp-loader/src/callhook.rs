@@ -241,7 +241,7 @@ mod tests {
         SEEN.lock().unwrap().push(r);
     }
 
-    thread_local! {
+    larp_core::fast_tls! {
         static RETURNS: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 

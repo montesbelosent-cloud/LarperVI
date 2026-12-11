@@ -292,7 +292,7 @@ static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 static CARD_ANY_DIRTY: AtomicBool = AtomicBool::new(false);
 static CARD_ACTIVE_SENT: AtomicUsize = AtomicUsize::new(0);
 
-thread_local! {
+larp_core::fast_tls! {
     /// Reusable scratch buffer for `crate::watch::writes_into` so refreshes
     /// do not allocate/free a fresh `Vec<(usize, u64)>` on every range check.
     static WATCH_SCRATCH: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1027,7 +1027,7 @@ struct WideBatch {
     jobs: std::collections::VecDeque<Job>,
 }
 
-thread_local! {
+larp_core::fast_tls! {
     /// This thread's calls of [`wide`] are counted apart ([`wide_behind`]).
     static WIDE_BEHIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -3811,7 +3811,7 @@ impl Found {
 /// Answers a thread keeps at a time.
 const KEPT: usize = 4;
 
-thread_local! {
+larp_core::fast_tls! {
     /// The thread's kept answers and the place of the next one.
     static KEPT_ANSWERS: std::cell::RefCell<(Vec<Kept>, usize)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
 }

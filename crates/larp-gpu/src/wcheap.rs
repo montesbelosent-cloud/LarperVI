@@ -104,7 +104,7 @@ struct Creating {
     decided: Option<Result<crate::bufobj::Heap, crate::bufobj::Out>>,
 }
 
-thread_local! {
+larp_core::fast_tls! {
     static CREATING: Cell<Option<Creating>> = const { Cell::new(None) };
     /// The buffer object of `crate::bufobj` the layer registered inside the
     /// creation under way on this thread.

@@ -626,7 +626,7 @@ pub(crate) fn shapes_line(frames: f64) {
     );
 }
 
-thread_local! {
+larp_core::fast_tls! {
     /// The numbers of the shapes the thread named last, each at the place
     /// its words hash to: a shape's number never changes, so the title's
     /// creates of placed views mostly find it here, with no lock.

@@ -114,7 +114,7 @@ mod on {
     static STATUS_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
     static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 
-    thread_local! {
+    larp_core::fast_tls! {
         /// The phase this worker is in and since when, and the nanoseconds
         /// charged to each phase of its request so far.
         static NOW: Cell<(Option<Phase>, Option<Instant>)> = const { Cell::new((None, None)) };

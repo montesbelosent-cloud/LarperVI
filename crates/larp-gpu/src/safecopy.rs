@@ -279,7 +279,7 @@ pub(crate) mod how {
 /// Outside a step.
 const NOT_STEP: u8 = u8::MAX;
 
-thread_local! {
+larp_core::fast_tls! {
     /// In a copy or fill step: [`how::NONE`] until its first read says how
     /// it went; [`NOT_STEP`] outside one.
     static STEP: std::cell::Cell<u8> = const { std::cell::Cell::new(NOT_STEP) };

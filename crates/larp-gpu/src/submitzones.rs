@@ -85,7 +85,7 @@ pub(crate) enum Kind {
     Host,
 }
 
-thread_local! {
+larp_core::fast_tls! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
     /// With `LARP_CARD_TIMES`: the stage of `Host::submit` this thread is

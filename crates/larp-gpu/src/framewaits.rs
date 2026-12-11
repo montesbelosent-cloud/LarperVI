@@ -109,7 +109,7 @@ static IN: [[AtomicU64; 3]; CALLS] = [const { [const { AtomicU64::new(0) }; 3] }
 /// microseconds asleep.
 static SLEPT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-thread_local! {
+larp_core::fast_tls! {
     /// Whether this thread is inside a call counted here: a call of the
     /// title's that another one makes (the extended form of one) counts
     /// once.
@@ -240,7 +240,7 @@ fn place(key: usize) -> &'static [AtomicU64; 4] {
 /// polls test a word and sleep again.
 const LOOP_GAP: Duration = Duration::from_micros(100);
 
-thread_local! {
+larp_core::fast_tls! {
     /// This thread's last `Sleep` counted: the place, and when it returned.
     static LAST_SLEEP: Cell<Option<(usize, Instant)>> = const { Cell::new(None) };
 }

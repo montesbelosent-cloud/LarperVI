@@ -78,7 +78,7 @@ static UNCONSUMED: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "diagnostics")]
 static TALLY: Mutex<Option<Tally>> = Mutex::new(None);
 
-thread_local! {
+larp_core::fast_tls! {
     /// What the setters of each kind (graphics, compute) last stored on
     /// this thread and no bind has taken yet: (address, size, frame);
     /// address 0 for none.
