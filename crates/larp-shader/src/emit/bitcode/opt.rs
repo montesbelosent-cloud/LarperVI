@@ -823,6 +823,9 @@ impl Module {
         let mut masked_select_clean = false;
         let mut masked_select_scratch = ElideSelectScratch::default();
         if needs_merge || passes & MASKED_SELECT != 0 {
+            if passes & FIXED != 0 {
+                self.hoist_fixed_handles();
+            }
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -3330,6 +3333,266 @@ impl Module {
             Some(tables.contains(&field(0)?) && field(2)? == u64::from(ROOT_CBV_SPACE) && field(3)? == 0)
         };
         binding().unwrap_or(false)
+    }
+
+    /// Loop-invariant code motion for descriptor-table metadata lookups
+    /// (`SLOT_TABLES`, `SLOT_SHIFTS`, `SLOT_STRIDES`) and heap/binding handle
+    /// creation (`createHandleFromHeap`, `createHandleFromBinding`,
+    /// `annotateHandle`). Only hoists the uniform/scalar address-and-handle
+    /// slice feeding those roots out of natural loops to the loop header's
+    /// immediate dominator (`idom[h]`), avoiding VGPR live-range inflation on
+    /// arbitrary per-lane math while eliminating repeated global descriptor
+    /// table loads inside hot raymarch / froxel / imageStore loops.
+    fn hoist_fixed_handles(&mut self) -> bool {
+        let (rpo, preds, idom) = self.analyze();
+        let nblocks = self.blocks.len();
+        let dominates = |a: usize, mut b: usize| -> bool {
+            while b != a {
+                if b == 0 || b == usize::MAX {
+                    return false;
+                }
+                let next = idom[b];
+                if next == b {
+                    return false;
+                }
+                b = next;
+            }
+            true
+        };
+
+        // Detect natural loops via back-edges (b -> h where h dominates b, h != 0).
+        // Track each block's innermost enclosing loop header AND its latch so we
+        // only hoist from blocks that execute unconditionally every iteration of
+        // that loop (dominating the latch), avoiding extending cold-branch handle
+        // live ranges across giant outer loops.
+        let mut inner_header: Vec<Option<usize>> = vec![None; nblocks];
+        let mut header_latch: Vec<Option<usize>> = vec![None; nblocks];
+        let mut any_loop = false;
+        let mut stack: Vec<usize> = Vec::new();
+        let mut visited: Vec<usize> = Vec::new();
+        let mut mark = vec![0usize; nblocks];
+        let mut epoch = 0usize;
+        for &b in &rpo {
+            let succs: &[usize] = match self.blocks[b].term {
+                Some(Term::Br(t)) => &[t],
+                Some(Term::CondBr(_, t, f)) => &[t, f],
+                _ => &[],
+            };
+            for &h in succs {
+                if h == 0 || idom[h] == usize::MAX || !dominates(h, b) {
+                    continue;
+                }
+                any_loop = true;
+                header_latch[h] = match header_latch[h] {
+                    None => Some(b),
+                    Some(_) => Some(usize::MAX), // multiple latches: only header itself dominates all
+                };
+                epoch += 1;
+                visited.clear();
+                stack.clear();
+                mark[h] = epoch;
+                visited.push(h);
+                if b != h {
+                    mark[b] = epoch;
+                    visited.push(b);
+                    stack.push(b);
+                }
+                while let Some(u) = stack.pop() {
+                    for &p in &preds[u] {
+                        if (p == 0 || idom[p] != usize::MAX) && mark[p] != epoch {
+                            mark[p] = epoch;
+                            visited.push(p);
+                            stack.push(p);
+                        }
+                    }
+                }
+                for &u in &visited {
+                    match inner_header[u] {
+                        None => inner_header[u] = Some(h),
+                        Some(prev) if prev != h && dominates(prev, h) => {
+                            inner_header[u] = Some(h);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if !any_loop {
+            return false;
+        }
+
+        let ff = self.fixed_funcs();
+        let heap_fn = self.funcs.iter().position(|f| f.name == "dx.op.createHandleFromHeap").map(|x| x as u32);
+        let umin_fn = self.funcs.iter().position(|f| f.name == "dx.op.binary.i32").map(|x| x as u32);
+        let cbuf_fn: Vec<bool> = self.funcs.iter().map(|f| f.name.starts_with("dx.op.cbufferLoadLegacy")).collect();
+
+        // Check whether `i` is a host-owned fixed metadata table read (SLOT_TABLES/SHIFTS/STRIDES;
+        // excludes SLOT_MEMORY so dynamic memory directory lookups are never speculated).
+        let is_host_table_read = |i: u32| -> bool {
+            let Op::Call(f, args) = &self.insts[i as usize].op else {
+                return false;
+            };
+            if !ff.buf_load[*f as usize] {
+                return false;
+            }
+            let call = |v: V, expected: Option<u32>| -> Option<&[V]> {
+                let target = expected?;
+                let V::Inst(a) = v else { return None };
+                let Op::Call(cf, cargs) = &self.insts[a as usize].op else { return None };
+                (*cf == target).then_some(&cargs[..])
+            };
+            let check = || -> Option<bool> {
+                let annotated = call(*args.get(1)?, ff.annotate)?;
+                let made = call(*annotated.get(1)?, ff.binding)?;
+                let V::Const(bind) = *made.get(1)? else { return None };
+                let Const::Aggregate(fields) = &self.consts[bind as usize].1 else { return None };
+                let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
+                    Const::Int(x) => Some(x as u64 & 0xffff_ffff),
+                    _ => None,
+                };
+                let tables = [SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES].map(u64::from);
+                Some(tables.contains(&field(0)?) && field(2)? == u64::from(ROOT_CBV_SPACE) && field(3)? == 0)
+            };
+            check().unwrap_or(false)
+        };
+
+        let is_handle_op = |i: u32| -> bool {
+            let Op::Call(f, _) = self.insts[i as usize].op else {
+                return false;
+            };
+            Some(f) == heap_fn || Some(f) == ff.binding || Some(f) == ff.annotate
+        };
+
+        let is_hoistable_helper = |i: u32| -> bool {
+            let inst = &self.insts[i as usize];
+            match &inst.op {
+                Op::Bin(op, _, b) => match op {
+                    Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor => {
+                        matches!(self.types[inst.ty.0 as usize], TypeDef::Int(_))
+                    }
+                    Bin::Shl | Bin::LShr | Bin::AShr => {
+                        self.int_bits(inst.ty).is_some_and(|w| {
+                            self.int_k(*b).is_some_and(|(_, k)| k < u64::from(w))
+                        })
+                    }
+                    _ => false,
+                },
+                Op::Cast(Cast::Trunc | Cast::ZExt | Cast::SExt | Cast::Bitcast, _) => true,
+                Op::Cmp(p, _, _) => *p >= pred::EQ,
+                Op::Select(..) => matches!(self.types[inst.ty.0 as usize], TypeDef::Int(_)),
+                Op::Extract(..) => true,
+                Op::Call(f, args) => {
+                    if is_handle_op(i) || is_host_table_read(i) {
+                        return true;
+                    }
+                    if cbuf_fn[*f as usize] {
+                        return true;
+                    }
+                    if Some(*f) == umin_fn
+                        && args.len() == 3
+                        && args.first().and_then(|&a| self.int_k(a)).is_some_and(|(_, c)| (37..=40).contains(&c))
+                    {
+                        return true;
+                    }
+                    false
+                }
+                _ => false,
+            }
+        };
+
+        let mut def_blk = vec![usize::MAX; self.insts.len()];
+        for &b in &rpo {
+            let blk = &self.blocks[b];
+            for &i in blk.phis.iter().chain(&blk.body) {
+                def_blk[i as usize] = b;
+            }
+        }
+
+        // Seed backward slice from unconditionally-executed loop-resident handle
+        // ops and host table reads (blocks that dominate the loop's latch).
+        let is_uncond_in_loop = |b: usize| -> bool {
+            let Some(h) = inner_header[b] else { return false };
+            match header_latch[h] {
+                Some(usize::MAX) => b == h,
+                Some(latch) => dominates(b, latch),
+                None => false,
+            }
+        };
+        let mut want = vec![false; self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        for &b in &rpo {
+            if !is_uncond_in_loop(b) {
+                continue;
+            }
+            for &i in &self.blocks[b].body {
+                if is_handle_op(i) || is_host_table_read(i) {
+                    want[i as usize] = true;
+                    work.push(i);
+                }
+            }
+        }
+        while let Some(id) = work.pop() {
+            for_each_operand(&self.insts[id as usize].op, |v| {
+                if let V::Inst(op) = v {
+                    let u = op as usize;
+                    let db = def_blk[u];
+                    if !want[u] && db != usize::MAX && is_uncond_in_loop(db) && is_hoistable_helper(op) {
+                        want[u] = true;
+                        work.push(op);
+                    }
+                }
+            });
+        }
+
+        // Forward RPO scan: hoist every marked instruction 1 loop level to idom[h].
+        let mut changed = false;
+        for &b in &rpo {
+            if !is_uncond_in_loop(b) {
+                continue;
+            }
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut keep = Vec::with_capacity(body.len());
+            for i in body {
+                if !want[i as usize] {
+                    keep.push(i);
+                    continue;
+                }
+                let mut dst = b;
+                // Hoist out of only the innermost enclosing loop (`idom[h]`)
+                // when `b` is inside a loop, rather than climbing across giant
+                // outer loops where keeping cold inner-loop handles live across
+                // thousands of outer instructions pushes register pressure over
+                // GPU occupancy cliffs. Wait: if `b` is a direct non-branched
+                // body of an inner loop inside an outer loop, 1 level already
+                // eliminates the inner loop's per-iteration descriptor fetch.
+                if let Some(h) = inner_header[dst] {
+                    let cand = idom[h];
+                    if cand != usize::MAX {
+                        let mut ok = true;
+                        for_each_operand(&self.insts[i as usize].op, |v| {
+                            if let V::Inst(op) = v {
+                                let db = def_blk[op as usize];
+                                if db == usize::MAX || !dominates(db, cand) {
+                                    ok = false;
+                                }
+                            }
+                        });
+                        if ok {
+                            dst = cand;
+                        }
+                    }
+                }
+                if dst != b {
+                    self.blocks[dst].body.push(i);
+                    def_blk[i as usize] = dst;
+                    changed = true;
+                } else {
+                    keep.push(i);
+                }
+            }
+            self.blocks[b].body = keep;
+        }
+        changed
     }
 
     /// Extracts `((func_id, handle, index, elem_off), mask)` from a
