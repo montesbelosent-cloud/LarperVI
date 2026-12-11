@@ -2305,20 +2305,31 @@ impl Sent {
 
     /// Update the same per-list state used by begin and forget, returning
     /// the word range the caller must write at this bind point.
+    ///
+    /// Under unified root signatures, pipelines sharing a constants parameter
+    /// may declare different `user_data_dwords` (e.g., 12 DW then 16 DW or
+    /// vice versa). Words already written to the GPU remain valid until the
+    /// root signature changes or `forget` is called, so growing sends the
+    /// minimal span covering `old.len()..values.len()` (plus any changed
+    /// prefix), and shrinking updates `0..values.len()` in place while keeping
+    /// the trailing `values.len()..old.len()` cached words intact.
     fn update_constants(&mut self, compute: bool, param: u32, values: &[u32]) -> std::ops::Range<usize> {
         let had = self.at(compute, param);
-        let previous = (had.kind == Arg::Constants as u8).then_some(had.words.as_slice());
+        let was_constants = had.kind == Arg::Constants as u8;
+        let previous = was_constants.then_some(had.words.as_slice());
         let range = constant_span(previous, values);
         if range.is_empty() {
             return range;
         }
         had.kind = Arg::Constants as u8;
-        let changed = &values[range.clone()];
-        if had.words.len() == values.len() {
-            had.words[range.clone()].copy_from_slice(changed);
-        } else {
+        if !was_constants {
             had.words.clear();
             had.words.extend_from_slice(values);
+        } else {
+            if had.words.len() < values.len() {
+                had.words.resize(values.len(), 0);
+            }
+            had.words[range.clone()].copy_from_slice(&values[range.clone()]);
         }
         range
     }
@@ -2352,19 +2363,26 @@ impl Sent {
 }
 
 // D3D12 preserves untouched root constants. Keep one call even when
-// unchanged words separate the first and last changed word.
+// unchanged words separate the first and last changed word, and handle
+// mixed lengths on a shared unified root constants parameter without
+// skipping unwritten tail words or discarding already-written tail words.
 fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
-    let Some(old) = old.filter(|v| v.len() == new.len()) else {
+    let Some(old) = old else {
         return 0..new.len();
     };
-    if old == new {
-        return 0..0;
+    let common = old.len().min(new.len());
+    let first_diff = old[..common].iter().zip(&new[..common]).position(|(a, b)| a != b);
+    if new.len() > old.len() {
+        let start = first_diff.unwrap_or(old.len());
+        return start..new.len();
     }
-    let first = old.iter().zip(new).position(|(a, b)| a != b).unwrap();
-    let tail = old[first + 1..]
+    let Some(first) = first_diff else {
+        return 0..0;
+    };
+    let tail = old[first + 1..new.len()]
         .iter()
         .rev()
-        .zip(new.iter().rev())
+        .zip(new[first + 1..].iter().rev())
         .take_while(|(a, b)| a == b)
         .count();
     first..new.len() - tail
@@ -2575,11 +2593,43 @@ mod constant_span_tests {
         let a = [1, 2, 3, 4, 5, 6];
         let b = [1, 7, 3, 8, 5, 6];
         assert_eq!(constant_span(None, &a), 0..6);
-        assert_eq!(constant_span(Some(&a[..3]), &a), 0..6);
+        // Growing: only unwritten words (and any differing prefix) are sent.
+        assert_eq!(constant_span(Some(&a[..3]), &a), 3..6);
+        assert_eq!(constant_span(Some(&[1, 9, 3]), &a), 1..6);
+        // Shrinking: identical prefix skips sending; differing prefix sends minimal span.
+        assert_eq!(constant_span(Some(&a), &a[..3]), 0..0);
+        assert_eq!(constant_span(Some(&a), &[1, 9, 3]), 1..2);
         assert_eq!(constant_span(Some(&a), &a), 0..0);
         assert_eq!(constant_span(Some(&a), &b), 1..4);
     }
 
+    #[test]
+    fn unified_root_mixed_constant_lengths_preserve_and_invalidate_tail() {
+        let mut state = State::default();
+        state.bind_root_if_changed(false, 1, || {});
+        // Pipeline A writes 12 DW, Pipeline B writes 16 DW with identical prefix -> sends 12..16.
+        let p12: Vec<u32> = (1..=12).collect();
+        let p16: Vec<u32> = (1..=16).collect();
+        assert_eq!(state.sent.update_constants(false, 0, &p12), 0..12);
+        assert_eq!(state.sent.update_constants(false, 0, &p16), 12..16);
+
+        // Pipeline C writes 12 DW with one changed word -> sends only 4..5, preserving 12..16 on GPU.
+        let mut p12_mod = p12.clone();
+        p12_mod[4] = 99;
+        assert_eq!(state.sent.update_constants(false, 0, &p12_mod), 4..5);
+        // Back to Pipeline B (16 DW): 12..16 are still valid on GPU, only word 4 differs.
+        assert_eq!(state.sent.update_constants(false, 0, &p16), 4..5);
+        assert_eq!(state.sent.update_constants(false, 0, &p16), 0..0);
+
+        // After forget() or RS change, writing 12 DW must NOT leave stale 12..16 cached!
+        state.sent.forget(false, 0);
+        assert_eq!(state.sent.update_constants(false, 0, &p12), 0..12);
+        assert_eq!(state.sent.update_constants(false, 0, &p16), 12..16);
+
+        state.bind_root_if_changed(false, 2, || {});
+        assert_eq!(state.sent.update_constants(false, 0, &p12), 0..12);
+        assert_eq!(state.sent.update_constants(false, 0, &p16), 12..16);
+    }
     #[test]
     fn changing_constants_reconstruct_every_word() {
         let mut seed = 23u64;
@@ -2598,6 +2648,26 @@ mod constant_span_tests {
                 old[r.clone()].copy_from_slice(&new[r]);
                 assert_eq!(old, new);
             }
+        }
+        // Mixed-length fuzz against a simulated GPU root-constants buffer (24 DW).
+        let mut state = State::default();
+        state.bind_root_if_changed(true, 1, || {});
+        let mut gpu = [0xDEAD_BEEFu32; 24];
+        for i in 0..1000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let len = (((seed >> 32) as usize % 6) + 1) * 4; // 4, 8, 12, 16, 20, or 24 DW
+            if i % 37 == 0 {
+                state.sent.forget(true, 0);
+                gpu = [0xCAFE_BABEu32; 24];
+            }
+            let mut want = vec![0u32; len];
+            for (k, w) in want.iter_mut().enumerate() {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *w = if (seed & 3) == 0 { (seed >> 16) as u32 } else { k as u32 };
+            }
+            let r = state.sent.update_constants(true, 0, &want);
+            gpu[r.clone()].copy_from_slice(&want[r]);
+            assert_eq!(&gpu[..len], want.as_slice());
         }
     }
 }
