@@ -104,7 +104,7 @@ fn build() -> &'static [u8; 32] {
             );
         }
         crate::descriptor::host::probe_view_limit();
-        build_hash_with(
+        let base = build_hash_with(
             limit,
             larp_shader::emit::view_heap_limit(),
             larp_shader::emit::view_title_limit(),
@@ -114,7 +114,15 @@ fn build() -> &'static [u8; 32] {
             larp_shader::emit::host_nvidia(),
             larp_shader::emit::shader_opt(),
             |name| std::env::var_os(name),
-        )
+        );
+        if larp_shader::emit::native_fp16_enabled() {
+            let mut hash = blake3::Hasher::new();
+            hash.update(&base);
+            hash.update(b"LARP_FP16_FULL native");
+            *hash.finalize().as_bytes()
+        } else {
+            base
+        }
     })
 }
 

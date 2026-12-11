@@ -4040,6 +4040,27 @@ fn create() -> windows::core::Result<Host> {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
         say_card(adapter.as_ref());
+        let software_adapter = adapter
+            .as_ref()
+            .and_then(|a| a.GetDesc1().ok())
+            .is_some_and(|d| {
+                d.VendorId == 0x1414 || (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
+            });
+        let mut options4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        let native_fp16 = !software_adapter
+            && device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS4,
+                (&raw mut options4).cast(),
+                std::mem::size_of_val(&options4) as u32,
+            ).is_ok()
+            && options4.Native16BitShaderOpsSupported.as_bool();
+        larp_shader::emit::set_host_native_fp16(native_fp16);
+        tracing::info!(
+            supported = native_fp16,
+            enabled = larp_shader::emit::native_fp16_enabled(),
+            software = software_adapter,
+            "host device: native 16-bit shader ops"
+        );
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,

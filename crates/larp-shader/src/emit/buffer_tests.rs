@@ -140,6 +140,11 @@ mod gpu {
         0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
     }
 
+    /// VOP2 with a VGPR for source 1.
+    const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1ff)
+    }
+
     /// MUBUF `buffer_store_dword vdata, off, s[srsrc:srsrc+3], 0 offset:byte_off`.
     const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
         [
@@ -2666,6 +2671,34 @@ mod gpu {
         }
     }
 
+    fn build_native_fp16_cs(body: &[u32]) -> HostShader {
+        let old = lower::TEST_NATIVE_FP16.replace(Some(true));
+        let shader = build_valu_cs(body);
+        lower::TEST_NATIVE_FP16.set(old);
+        shader
+    }
+
+    #[test]
+    fn native_fp16_keeps_f32_multiply_add_rounding() {
+        // 1.5 x (1 + 2^-10) - 2^-24 lies below a half-precision midpoint.
+        // FP32 rounds it to the midpoint, so the second round picks 0x3e02.
+        let input = [[0x3e00_3e00, 0x3c01_3c01, 0x8001_8001, 0]];
+        let programs: [(&[u32], u32); 3] = [
+            // v_mov_b32 v0, v3; v_fmac_f16 v0, v1, v2
+            (&[vop1(1, 0, vgpr(3)), vop2(0x36, 0, 2, vgpr(1))], 0x8001_3e02),
+            // v_fma_f16 v0, v1, v2, v3
+            (&[0xd74b_0000, 0x040e_0501], 0x0000_3e02),
+            // v_pk_fma_f16 v0, v1, v2, v3 op_sel_hi:[1,1,1]
+            (&[0xcc0e_4000, 0x1c0e_0501], 0x3e02_3e02),
+        ];
+        for (body, expected) in programs {
+            let shader = build_native_fp16_cs(body);
+            run_cases(&shader, &input, |backend, _, result| {
+                assert_eq!(result, expected, "{backend}, {body:08x?}");
+            });
+        }
+    }
+
     #[test]
     fn a7_quad_live_uses_quad_op_across_x_and_y() {
         // Pixel shader with `s_and_b32` + `s_cbranch_scc0` + `s_wqm_b32` that triggers `Atom::QuadLive`:
@@ -4794,5 +4827,116 @@ mod gpu {
             }
         });
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn native_fp16_keeps_conversion_rounding_and_nan_bits() {
+        let nearest = build_native_fp16_cs(&[vop1(0x00a, 0, vgpr(1))]);
+        let toward_zero = build_native_fp16_cs(&[vop2(0x2f, 0, 2, vgpr(1))]);
+        // The shaders read the first two words. The last two carry the expected
+        // nearest-even result and the expected packed toward-zero result.
+        let cases = [
+            [0x3f80_1800, 0xbf80_1800, 0x3c01, 0xbc00_3c00],
+            [0x3300_d959, 0xb300_d959, 0x0001, 0x8000_0000],
+            [0x477f_f000, 0xc77f_f000, 0x7c00, 0xfbff_7bff],
+            [0x7f80_0001, 0xffc0_1234, 0x7e00, 0xfe00_7e00],
+        ];
+        for (shader, expected) in [(&nearest, 2), (&toward_zero, 3)] {
+            run_cases(shader, &cases, |backend, case, result| {
+                assert_eq!(result, case[expected], "{backend}, {case:08x?}");
+            });
+        }
+    }
+
+    #[test]
+    fn native_fp16_arithmetic_matches_widened_edge_cases() {
+        fn build(body: &[u32], native: bool) -> HostShader {
+            let old = lower::TEST_NATIVE_FP16.replace(Some(native));
+            let shader = build_valu_cs(body);
+            lower::TEST_NATIVE_FP16.set(old);
+            shader
+        }
+
+        // Edge-case pairs covering smallest subnormal (0x0001), normal/subnormal
+        // boundary (0x03ff / 0x0400), signed zeros (+/-0), and halfway ties (RNE)
+        // in both normal and subnormal ranges.
+        let scalar_pairs: [(u16, u16); 16] = [
+            (0x0001, 0x0001), // min subnormal + / - / * min subnormal
+            (0x0001, 0x8001), // min subnormal cancellation & sign
+            (0x0001, 0x3c00), // min subnormal with 1.0
+            (0x0001, 0x4000), // min subnormal with 2.0
+            (0x03ff, 0x0001), // max subnormal + min subnormal -> min normal
+            (0x0400, 0x0001), // min normal - min subnormal -> max subnormal
+            (0x0400, 0x3800), // min normal * 0.5 -> subnormal
+            (0x03ff, 0x4000), // max subnormal * 2.0 -> normal
+            (0x0000, 0x0000), // +0 and +0
+            (0x8000, 0x8000), // -0 and -0
+            (0x0000, 0x8000), // +0 and -0
+            (0x8000, 0x3c00), // -0 with 1.0
+            (0x3c00, 0xbc00), // 1.0 + (-1.0) -> +0
+            (0x3c00, 0x1000), // 1.0 + 2^-11 (halfway tie to even -> 0x3c00)
+            (0x3c01, 0x1000), // (1 + ulp) + 2^-11 (halfway tie to even -> 0x3c02)
+            (0x0003, 0x3800), // 3*min_sub * 0.5 (subnormal halfway tie -> 0x0002)
+        ];
+        let scalar_cases: Vec<[u32; 4]> = scalar_pairs
+            .iter()
+            .map(|&(a, b)| [u32::from(a), u32::from(b), 0, 0])
+            .collect();
+        let packed_cases: Vec<[u32; 4]> = scalar_pairs
+            .chunks_exact(2)
+            .map(|chunk| {
+                let a = u32::from(chunk[0].0) | (u32::from(chunk[1].0) << 16);
+                let b = u32::from(chunk[0].1) | (u32::from(chunk[1].1) << 16);
+                [a, b, 0, 0]
+            })
+            .collect();
+
+        // Scalar ops: v_add_f16, v_sub_f16, v_subrev_f16, v_mul_f16
+        let scalar_ops: [(&str, [u32; 1]); 4] = [
+            ("v_add_f16", [vop2(0x32, 0, 2, vgpr(1))]),
+            ("v_sub_f16", [vop2(0x33, 0, 2, vgpr(1))]),
+            ("v_subrev_f16", [vop2(0x34, 0, 2, vgpr(1))]),
+            ("v_mul_f16", [vop2(0x35, 0, 2, vgpr(1))]),
+        ];
+        // Packed ops: v_pk_add_f16, v_pk_mul_f16 (op_sel_hi:[1,1])
+        let packed_ops: [(&str, [u32; 2]); 2] = [
+            ("v_pk_add_f16", [0xcc0f_0000, 0x1802_0501]),
+            ("v_pk_mul_f16", [0xcc10_0000, 0x1802_0501]),
+        ];
+
+        let programs: Vec<(&str, &[u32], &[[u32; 4]])> = scalar_ops
+            .iter()
+            .map(|(n, b)| (*n, b.as_slice(), scalar_cases.as_slice()))
+            .chain(packed_ops.iter().map(|(n, b)| (*n, b.as_slice(), packed_cases.as_slice())))
+            .collect();
+
+        for (name, body, cases) in programs {
+            let widened = build(body, false);
+            let native = build(body, true);
+            let sfi0 = |dxil: &[u8]| {
+                let c = crate::dxbc::Container::parse(dxil).unwrap();
+                let f = c.part(crate::dxbc::FourCC(*b"SFI0")).unwrap();
+                u64::from_le_bytes(f.data.try_into().unwrap())
+            };
+            assert_eq!(sfi0(&widened.dxil) & 0x4_0000, 0, "{name}: widened must not require native fp16");
+            assert_ne!(sfi0(&native.dxil) & 0x4_0000, 0, "{name}: native must require native fp16");
+
+            let mut expected: Vec<(String, [u32; 4], u32)> = Vec::new();
+            run_cases(&widened, cases, |backend, case, result| {
+                expected.push((backend.to_string(), case, result));
+            });
+            let mut idx = 0usize;
+            run_cases(&native, cases, |backend, case, result| {
+                let (ref exp_backend, exp_case, exp_result) = expected[idx];
+                idx += 1;
+                assert_eq!(backend, exp_backend);
+                assert_eq!(case, exp_case);
+                assert_eq!(
+                    result, exp_result,
+                    "{name} on {backend} case={case:08x?}: native={result:#010x} != widened={exp_result:#010x}"
+                );
+            });
+            assert_eq!(idx, expected.len());
+        }
     }
 }
