@@ -20846,7 +20846,7 @@ mod int_image_load_tests {
         emit_image_load_cs_with_wave64(load, body, false)
     }
 
-    fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
+    pub(super) fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
     }
 
@@ -21659,6 +21659,7 @@ pub(super) fn dxil_barrier_modes(dxil: &[u8]) -> Vec<u64> {
 
 #[cfg(test)]
 mod w32_barrier_opt_tests {
+    use super::int_image_load_tests::{dxil_records, emit_image_load_cs};
     use super::*;
 
     #[test]

@@ -2748,6 +2748,18 @@ impl Module {
                 }
             }
         }
+        // Verify every phi in `pre_set` and `counts_blk` only references predecessors in `pre_set`
+        // (and when `m1_synthetic_lds`, `counts_blk` has no phis as already checked above).
+        for &b in pre_set.iter().chain(std::iter::once(&counts_blk)) {
+            for &pid in &self.blocks[b].phis {
+                let Op::Phi(ref inc) = self.insts[pid as usize].op else {
+                    return false;
+                };
+                if inc.iter().any(|&(_, from)| !pre_set.contains(&from)) {
+                    return false;
+                }
+            }
+        }
         // Kahn's topological sort of `pre_set` (proves acyclic + gives clone order).
         let mut indeg: HashMap<usize, usize> = pre_set.iter().map(|&b| (b, 0)).collect();
         for &b in &pre_set {
@@ -3042,6 +3054,7 @@ impl Module {
             clone_map.insert(b, dst);
         }
         let clone_alloc = if counts_blk == 0 {
+            clone_map.insert(0, 0);
             0
         } else {
             let dst = self.new_block();
