@@ -5,11 +5,25 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+/// Filters module optimization passes by host capabilities.
+/// `MASKED_SELECT` stays gated to Wave32 hosts until AMD RDNA Wave64 runtime
+/// A/B validation is completed.
+pub(super) fn effective_module_passes(passes: u32) -> u32 {
+    if super::lower::host_uses_wave32() {
+        passes
+    } else {
+        passes & !super::bitcode::opt::MASKED_SELECT
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
     /// ([`Shader::heap_handle`]), for tests.
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// For tests: override `super::shader_opt()` pass mask deterministically
+    /// (independent of process `LARP_SHADER_OPT`).
+    pub(crate) static TEST_OPT_MASK: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -901,7 +915,11 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        #[cfg(test)]
+        let base_passes = TEST_OPT_MASK.get().unwrap_or_else(super::shader_opt);
+        #[cfg(not(test))]
+        let base_passes = super::shader_opt();
+        let mut passes = effective_module_passes(base_passes & super::bitcode::opt::MODULE);
         if passes != 0 {
             if super::host_uses_wave32() && super::w32_barrier_opt() {
                 passes |= super::bitcode::opt::BARRIERS;
