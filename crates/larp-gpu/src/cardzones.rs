@@ -120,12 +120,27 @@ pub(crate) const START: &str = "list start, before a draw or dispatch";
 /// hold otherwise.
 pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler dispatch";
 
+/// `LARP_CARD_TIMES` mode: 0 = off, 1 = full (including per-draw pipeline
+/// timestamps), 2 = coarse (`LARP_CARD_TIMES=coarse`: skips per-draw pipeline
+/// timestamps so profiling overhead stays low while keeping compute dispatches,
+/// RT builds, upscaler, copies, present, waits, and target-grouped draws).
+fn mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        if let Ok(v) = std::env::var("LARP_CARD_TIMES")
+            && v.trim().eq_ignore_ascii_case("coarse")
+        {
+            return 2;
+        }
+        u8::from(larp_core::switch::on("LARP_CARD_TIMES"))
+    })
+}
+
 /// Whether the card's time is summed by what ran (`LARP_CARD_TIMES` on, in
 /// the switch words of `larp_core::switch`: `set LARP_CARD_TIMES=0 && ...`
-/// stores `"0 "`, which is off).
+/// stores `"0 "`, which is off, or `LARP_CARD_TIMES=coarse`).
 pub(crate) fn times() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_CARD_TIMES"))
+    mode() != 0
 }
 
 /// Whether lists take timestamps at all in this run.
@@ -137,7 +152,7 @@ fn on() -> bool {
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    mode() == 1
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
