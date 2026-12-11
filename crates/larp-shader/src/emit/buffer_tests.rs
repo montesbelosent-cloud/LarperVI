@@ -5599,4 +5599,83 @@ mod gpu {
             }
         }
     }
+
+
+    mod ushort_mod4_tests {
+        use super::*;
+        use crate::emit::{HostShader, host};
+
+        const fn vop2(op: u32, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+            ((op & 0x3F) << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+        }
+
+        fn run_both_backends(sh: &HostShader, cases: &[[u32; 4]]) -> Vec<(&'static str, Vec<u32>)> {
+            let _one = host::GPU_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            for (warp, label) in [(false, "hardware"), (true, "warp")] {
+                if let Ok(host) = device(warp) {
+                    let res = run(&host, sh, cases, None)
+                        .unwrap_or_else(|e| panic!("{label} dispatch failed: {e}"));
+                    out.push((label, res));
+                }
+            }
+            assert!(!out.is_empty(), "neither hardware nor WARP D3D12 device available");
+            out
+        }
+
+        #[test]
+        fn buffer_load_ushort_aligned_and_straddling_match_on_gpu() {
+            // MUBUF op=0x0A (buffer_load_ushort), offen=bit 12
+            const fn buffer_load_ushort_offen(vdst: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+                [
+                    0x38 << 26 | 0x0A << 18 | 1 << 12,
+                    0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdst as u32) << 8 | vaddr as u32,
+                ]
+            }
+
+            // 1. Provably even dynamic offset `(v1 << 1)` has smaller DXIL than arbitrary `v1`.
+            let mut body_even = vec![vop2(0x1a, 5, 128 + 1, 1)]; // v5 = v1 << 1
+            body_even.extend_from_slice(&buffer_load_ushort_offen(0, 5, 8));
+            let body_any = buffer_load_ushort_offen(0, 1, 8);
+            let sh_even = build_valu_cs(&body_even);
+            let sh_any = build_valu_cs(&body_any);
+            assert!(
+                sh_even.dxil.len() < sh_any.dxil.len(),
+                "provably even buffer_load_ushort should elide 2nd rawBufferLoad: even={} any={}",
+                sh_even.dxil.len(),
+                sh_any.dxil.len()
+            );
+
+            // 2. Live GPU + WARP check of even (off=0,2) and straddling (off=3) ushort loads:
+            // Pre-store 0x3322_1100 at off 4 and 0x7766_5544 at off 8, then read at
+            // off = 4 + (v1 << 1) (provably even) and off = 4 + v2 (may straddle).
+            let mut body_live = Vec::new();
+            body_live.extend_from_slice(&[vop1(0x001, 5, 0xFF), 0x3322_1100]);
+            body_live.extend_from_slice(&[vop1(0x001, 6, 0xFF), 0x7766_5544]);
+            body_live.extend_from_slice(&buffer_store_dword(5, 8, 4));
+            body_live.extend_from_slice(&buffer_store_dword(6, 8, 8));
+            // v5 = (v1 << 1) + 4  (provably even)
+            body_live.push(vop2(0x1a, 5, 128 + 1, 1));
+            body_live.push(vop2(0x25, 5, 128 + 4, 5));
+            body_live.extend_from_slice(&buffer_load_ushort_offen(7, 5, 8));
+            // v6 = v2 + 4  (may straddle at v2 == 3)
+            body_live.push(vop2(0x25, 6, 128 + 4, 2));
+            body_live.extend_from_slice(&buffer_load_ushort_offen(8, 6, 8));
+            // v0 = v7 | (v8 << 16)
+            body_live.push(vop2(0x1a, 8, 128 + 16, 8));
+            body_live.push(vop2(0x1c, 0, vgpr(7), 8));
+            let sh_live = build_valu_cs(&body_live);
+            // Memory at [4..12]: bytes [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]
+            // v1=0 -> byte 4 -> 0x1100; v2=1 -> byte 5 -> 0x2211
+            // v1=1 -> byte 6 -> 0x3322; v2=3 -> byte 7 (straddles) -> 0x4433
+            // v1=2 -> byte 8 -> 0x5544; v2=2 -> byte 6 -> 0x3322
+            let cases = [[0, 1, 0, 0], [1, 3, 0, 0], [2, 2, 0, 0]];
+            let wants = [0x2211_1100u32, 0x4433_3322u32, 0x3322_5544u32];
+            for (backend, res) in run_both_backends(&sh_live, &cases) {
+                assert_eq!(res, wants, "buffer_load_ushort ({backend}) mismatch");
+            }
+        }
+    }
 }

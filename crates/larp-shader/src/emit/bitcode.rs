@@ -462,6 +462,151 @@ impl Module {
         }
     }
 
+    /// Evaluates a small tree of constant 32-bit integer arithmetic (e.g. `1 & 31`
+    /// emitted by un-folded shift masks prior to `opt.rs` constant folding).
+    fn eval_i32_k(&self, v: V, depth: u8) -> Option<u32> {
+        if let Some(k) = self.i32_k(v) {
+            return Some(k);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(id) = v else { return None };
+        match self.insts[id as usize].op {
+            Op::Bin(op, a, b) => {
+                let (ka, kb) = (self.eval_i32_k(a, depth - 1)?, self.eval_i32_k(b, depth - 1)?);
+                match op {
+                    Bin::Add => Some(ka.wrapping_add(kb)),
+                    Bin::Sub => Some(ka.wrapping_sub(kb)),
+                    Bin::Mul => Some(ka.wrapping_mul(kb)),
+                    Bin::And => Some(ka & kb),
+                    Bin::Or => Some(ka | kb),
+                    Bin::Xor => Some(ka ^ kb),
+                    Bin::Shl if kb < 32 => Some(ka.wrapping_shl(kb)),
+                    Bin::LShr if kb < 32 => Some(ka.wrapping_shr(kb)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Conservative 4-bit residue mask of `v % 4`: bit `r` (`0..=3`) is set when
+    /// `v % 4 == r` is possible. Values in `zero_mod4` are known multiples of 4
+    /// (such as raw-buffer `SLOT_SHIFTS` dwords, always `0 | 4 | 8 | 12`).
+    pub(crate) fn mod4_mask(&self, v: V, zero_mod4: &std::collections::HashSet<V>) -> u8 {
+        self.mod4_mask_depth(v, zero_mod4, 10)
+    }
+
+    fn mod4_mask_depth(&self, v: V, zero_mod4: &std::collections::HashSet<V>, depth: u8) -> u8 {
+        if let Some(k) = self.i32_k(v) {
+            return 1u8 << (k & 3);
+        }
+        if zero_mod4.contains(&v) {
+            return 0b0001;
+        }
+        if depth == 0 {
+            return 0b1111;
+        }
+        let V::Inst(id) = v else {
+            return 0b1111;
+        };
+        let convolve = |ma: u8, mb: u8, f: fn(u8, u8) -> u8| -> u8 {
+            let mut out = 0u8;
+            for ra in 0..4u8 {
+                if ma & (1 << ra) == 0 {
+                    continue;
+                }
+                for rb in 0..4u8 {
+                    if mb & (1 << rb) == 0 {
+                        continue;
+                    }
+                    out |= 1 << (f(ra, rb) & 3);
+                }
+            }
+            out
+        };
+        match &self.insts[id as usize].op {
+            Op::Bin(op, a, b) => match op {
+                Bin::Add => {
+                    let (ma, mb) = (
+                        self.mod4_mask_depth(*a, zero_mod4, depth - 1),
+                        self.mod4_mask_depth(*b, zero_mod4, depth - 1),
+                    );
+                    convolve(ma, mb, |x, y| x.wrapping_add(y))
+                }
+                Bin::Sub => {
+                    let (ma, mb) = (
+                        self.mod4_mask_depth(*a, zero_mod4, depth - 1),
+                        self.mod4_mask_depth(*b, zero_mod4, depth - 1),
+                    );
+                    convolve(ma, mb, |x, y| x.wrapping_add(4 - y))
+                }
+                Bin::Mul => {
+                    let (ma, mb) = (
+                        self.mod4_mask_depth(*a, zero_mod4, depth - 1),
+                        self.mod4_mask_depth(*b, zero_mod4, depth - 1),
+                    );
+                    convolve(ma, mb, |x, y| x * y)
+                }
+                Bin::And => {
+                    let (ma, mb) = (
+                        self.mod4_mask_depth(*a, zero_mod4, depth - 1),
+                        self.mod4_mask_depth(*b, zero_mod4, depth - 1),
+                    );
+                    convolve(ma, mb, |x, y| x & y)
+                }
+                Bin::Or => {
+                    let (ma, mb) = (
+                        self.mod4_mask_depth(*a, zero_mod4, depth - 1),
+                        self.mod4_mask_depth(*b, zero_mod4, depth - 1),
+                    );
+                    convolve(ma, mb, |x, y| x | y)
+                }
+                Bin::Xor => {
+                    let (ma, mb) = (
+                        self.mod4_mask_depth(*a, zero_mod4, depth - 1),
+                        self.mod4_mask_depth(*b, zero_mod4, depth - 1),
+                    );
+                    convolve(ma, mb, |x, y| x ^ y)
+                }
+                Bin::Shl => match self.eval_i32_k(*b, 4) {
+                    Some(0) => self.mod4_mask_depth(*a, zero_mod4, depth - 1),
+                    Some(1) => {
+                        let ma = self.mod4_mask_depth(*a, zero_mod4, depth - 1);
+                        let mut out = 0u8;
+                        if ma & 0b0101 != 0 {
+                            out |= 0b0001;
+                        }
+                        if ma & 0b1010 != 0 {
+                            out |= 0b0100;
+                        }
+                        out
+                    }
+                    Some(sh) if sh < 32 => 0b0001,
+                    _ => 0b1111,
+                },
+                _ => 0b1111,
+            },
+            Op::Select(_, t, f) => {
+                self.mod4_mask_depth(*t, zero_mod4, depth - 1)
+                    | self.mod4_mask_depth(*f, zero_mod4, depth - 1)
+            }
+            Op::Call(fid, args) => {
+                if self.funcs[*fid as usize].name == "dx.op.binary.i32"
+                    && args.len() == 3
+                    && matches!(self.i32_k(args[0]), Some(37..=40))
+                {
+                    self.mod4_mask_depth(args[1], zero_mod4, depth - 1)
+                        | self.mod4_mask_depth(args[2], zero_mod4, depth - 1)
+                } else {
+                    0b1111
+                }
+            }
+            _ => 0b1111,
+        }
+    }
+
     /// The value of an f32 constant (unwrapping `bitcast` from `i32`); `None` for anything else.
     pub fn float_k(&self, mut v: V) -> Option<f32> {
         loop {
@@ -3056,5 +3201,55 @@ mod tests {
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+
+    #[test]
+    fn mod4_mask_tracks_even_and_zero_mod4_expressions() {
+        use std::collections::HashSet;
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let b = m.new_block();
+        let unk = m.phi(b, i32t);
+        let shift = m.phi(b, i32t);
+        let zero_mod4: HashSet<V> = [shift].into_iter().collect();
+
+        let k1 = m.i32(1);
+        let k2 = m.i32(2);
+        let k3 = m.i32(3);
+        let k4 = m.i32(4);
+
+        assert_eq!(m.mod4_mask(k3, &zero_mod4), 1 << 3);
+        assert_eq!(m.mod4_mask(shift, &zero_mod4), 0b0001);
+        assert_eq!(m.mod4_mask(unk, &zero_mod4), 0b1111);
+
+        // `(unk << 1) + 4 + shift` is always even (0 or 2 mod 4, never 3 mod 4).
+        let sh1 = m.bin(b, Bin::Shl, unk, k1);
+        assert_eq!(m.mod4_mask(sh1, &zero_mod4), 0b0101);
+        let plus4 = m.bin(b, Bin::Add, sh1, k4);
+        let biased = m.bin(b, Bin::Add, plus4, shift);
+        assert_eq!(m.mod4_mask(biased, &zero_mod4), 0b0101);
+        assert_eq!(m.mod4_mask(biased, &zero_mod4) & (1 << 3), 0);
+
+        // `select(cond, plus4, biased)` stays even.
+        let cond = m.cmp(b, pred::IULT, biased, shift);
+        let sel = m.select(b, cond, plus4, biased);
+        assert_eq!(m.mod4_mask(sel, &zero_mod4), 0b0101);
+
+        // `(unk << 1) | 1` can be 1 or 3 mod 4 (must keep straddle load).
+        let odd = m.bin(b, Bin::Or, sh1, k1);
+        assert_eq!(m.mod4_mask(odd, &zero_mod4), 0b1010);
+        assert_ne!(m.mod4_mask(odd, &zero_mod4) & (1 << 3), 0);
+
+        // `unk << (1 & 31)` (unfolded shift-mask before opt.rs) still proves even.
+        let k31 = m.i32(31);
+        let masked1 = m.bin(b, Bin::And, k1, k31);
+        let sh1_masked = m.bin(b, Bin::Shl, unk, masked1);
+        assert_eq!(m.mod4_mask(sh1_masked, &zero_mod4), 0b0101);
+
+        // `unk << 2` and `unk * 2`
+        let sh2 = m.bin(b, Bin::Shl, unk, k2);
+        assert_eq!(m.mod4_mask(sh2, &zero_mod4), 0b0001);
+        let mul2 = m.bin(b, Bin::Mul, unk, k2);
+        assert_eq!(m.mod4_mask(mul2, &zero_mod4), 0b0101);
     }
 }
