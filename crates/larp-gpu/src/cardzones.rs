@@ -145,7 +145,7 @@ pub(crate) fn times() -> bool {
 
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
-fn on() -> bool {
+pub(crate) fn on() -> bool {
     larp_tracy::ON || times()
 }
 
@@ -177,7 +177,7 @@ pub(crate) fn frame() {
     }
 }
 
-thread_local! {
+larp_core::fast_tls! {
     /// What the title is recording on this thread ([`title_records`]).
     static SCOPE: Cell<Option<&'static str>> = const { Cell::new(None) };
 }
@@ -415,7 +415,7 @@ pub(crate) struct Layer {
     sent: Sending,
 }
 
-thread_local! {
+larp_core::fast_tls! {
     /// The layer's own lists recorded on this thread for the submission
     /// it prepares, in the order they were closed ([`layers_sent`] takes
     /// them).
@@ -628,7 +628,7 @@ impl Sending {
     }
 }
 
-thread_local! {
+larp_core::fast_tls! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
     static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0 }) };

@@ -1299,8 +1299,11 @@ static DIRECT: OnceLock<Direct> = OnceLock::new();
 
 /// The heap's title range in stripes of `1 << STRIPE_SHIFT` bytes, each
 /// taken by the stripe lock its number modulo [`STRIPES`] names.
-const STRIPE_SHIFT: u32 = 12;
+const STRIPE_SHIFT: u32 = 14;
 const STRIPES: usize = 256;
+
+#[repr(align(64))]
+struct PadMutex(Mutex<()>);
 
 /// The stripe locks: an announcement written straight into the mapped card
 /// buffer ([`written_direct`]) writes each stripe's piece of its range
@@ -1308,11 +1311,8 @@ const STRIPES: usize = 256;
 /// piece reads its bytes from title memory and writes them with the lock
 /// held, so of two announcements of the same bytes the one that writes
 /// them last read them last, as under the feed's lock; those of other bytes
-/// write at once. The title's jobs announce some 4000 ranges a frame from
-/// many threads: under the feed's lock they waited for it 22 ms a frame,
-/// threads added up; with the stripes 1.6 ms. [`cards_own`] takes them all,
-/// in rising order, before the feed's lock.
-static STRIPE_LOCKS: [Mutex<()>; STRIPES] = [const { Mutex::new(()) }; STRIPES];
+/// write at once. Padded to 64 bytes to prevent false sharing across cores.
+static STRIPE_LOCKS: [PadMutex; STRIPES] = [const { PadMutex(Mutex::new(())) }; STRIPES];
 
 /// The card's own ranges as [`written_direct`] reads them (the feed's`r
 /// `cards_own`, [`cards_own`]): written with every stripe lock held, read`r
@@ -1343,7 +1343,7 @@ fn stripe_spans(from: usize, to: usize) -> impl Iterator<Item = (usize, usize, u
 
 /// Every stripe lock, taken in rising order.
 fn lock_stripes() -> Vec<std::sync::MutexGuard<'static, ()>> {
-    STRIPE_LOCKS.iter().map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner())).collect()
+    STRIPE_LOCKS.iter().map(|lock| lock.0.lock().unwrap_or_else(|e| e.into_inner())).collect()
 }
 
 /// [`written`] where the card buffer is mapped ([`DIRECT`]) and the check
@@ -1361,26 +1361,60 @@ fn written_direct(address: usize, end: usize, event: Event) -> bool {
     if from >= to {
         return true;
     }
-    let held = std::time::Instant::now();
+    let timing = cfg!(feature = "diagnostics") || crate::cardzones::on();
+    let held = timing.then(std::time::Instant::now);
     let mut kept = 0;
     for (stripe, at, till) in stripe_spans(from, to) {
-        let lock = STRIPE_LOCKS[stripe].lock().unwrap_or_else(|e| e.into_inner());
+        let lock = STRIPE_LOCKS[stripe].0.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a stripe lock is held ([`DirectOwn`]).
-        let pieces = outside(at, till, unsafe { &*DIRECT_OWN.0.get() });
-        for (a, b) in pieces {
-            write_direct(base, start, a, b);
-            kept += b - a;
+        let own = unsafe { &*DIRECT_OWN.0.get() };
+        if own.is_empty() {
+            write_direct(base, start, at, till);
+            kept += till - at;
+        } else {
+            let pieces = outside(at, till, own);
+            for (a, b) in pieces {
+                write_direct(base, start, a, b);
+                kept += b - a;
+            }
         }
         drop(lock);
     }
-    count(2 * event as usize, 1);
-    count(2 * event as usize + 1, kept as u64);
-    DIRECT_BYTES.fetch_add(kept as u64, Ordering::Relaxed);
-    if kept < to - from {
-        count(REFUSED, 1);
-        count(REFUSED + 1, (to - from - kept) as u64);
+    let refused = (to - from).saturating_sub(kept) as u64;
+    let us = held.map_or(0, |t| t.elapsed().as_micros() as u64);
+    larp_core::fast_tls! {
+        static LOCAL_DIRECT: std::cell::RefCell<([u64; 24], u64, u32)> =
+            const { std::cell::RefCell::new(([0u64; 24], 0, 0)) };
     }
-    count(HELD_US, held.elapsed().as_micros() as u64);
+    LOCAL_DIRECT.with_borrow_mut(|(slots, direct_b, n)| {
+        let idx = 2 * event as usize;
+        if idx + 1 < slots.len() {
+            slots[idx] += 1;
+            slots[idx + 1] += kept as u64;
+        }
+        *direct_b += kept as u64;
+        if refused != 0 {
+            slots[REFUSED] += 1;
+            slots[REFUSED + 1] += refused;
+        }
+        if us != 0 {
+            slots[HELD_US] += us;
+        }
+        *n += 1;
+        if *n >= 64 {
+            for (i, v) in slots.iter_mut().enumerate() {
+                if *v != 0 {
+                    count(i, *v);
+                    *v = 0;
+                }
+            }
+            if *direct_b != 0 {
+                DIRECT_BYTES.fetch_add(*direct_b, Ordering::Relaxed);
+                *direct_b = 0;
+            }
+            *n = 0;
+        }
+    });
     true
 }
 
@@ -1565,7 +1599,7 @@ fn program_words(program: Option<Program>) -> String {
 }
 
 #[cfg(feature = "diagnostics")]
-thread_local! {
+larp_core::fast_tls! {
     /// With the check: the program whose stage this thread binds
     /// ([`Binding`]).
     static PROGRAM: std::cell::Cell<Option<Program>> = const { std::cell::Cell::new(None) };
