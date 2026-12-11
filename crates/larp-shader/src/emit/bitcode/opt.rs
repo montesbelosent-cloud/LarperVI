@@ -942,7 +942,7 @@ impl Module {
             Op::Bin(op, _, b) => match op {
                 Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor => true,
                 Bin::UDiv | Bin::SDiv => {
-                    matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Double)
+                    matches!(self.types[inst.ty.0 as usize], TypeDef::Half | TypeDef::Float | TypeDef::Double)
                 }
                 Bin::URem => false,
                 Bin::Shl | Bin::LShr | Bin::AShr => self
@@ -955,7 +955,9 @@ impl Module {
                 | Cast::ZExt
                 | Cast::SExt
                 | Cast::UiToFp
-                | Cast::SiToFp,
+                | Cast::SiToFp
+                | Cast::FpTrunc
+                | Cast::FpExt,
                 _,
             ) => true,
             Op::Cmp(..) | Op::Select(..) => true,
@@ -1979,12 +1981,18 @@ impl Module {
             return false;
         };
         let to_float = matches!(to_ty, TypeDef::Float);
+        let to_half = matches!(to_ty, TypeDef::Half);
         match self.consts.get(c as usize).map(|(_, k)| k) {
             Some(Const::Int(bits)) if to_float && self.int_bits(from) == Some(32) => {
                 let b32 = *bits as u32;
                 !((b32 & 0x7fc0_0000) == 0x7f80_0000 && (b32 & 0x003f_ffff) != 0)
             }
+            Some(Const::Int(bits)) if to_half && self.int_bits(from) == Some(16) => {
+                let b16 = *bits as u16;
+                !((b16 & 0x7e00) == 0x7c00 && (b16 & 0x01ff) != 0)
+            }
             Some(Const::Float(_)) if self.int_bits(to) == Some(32) => true,
+            Some(Const::Half(_)) if self.int_bits(to) == Some(16) => true,
             Some(Const::Undef) => true,
             _ => false,
         }
@@ -2005,7 +2013,9 @@ impl Module {
     /// rejecting signaling-NaN integer bit patterns into `f32`.
     fn const_bitcast(&mut self, v: V, from: Ty, to: Ty) -> Option<V> {
         let V::Const(c) = v else { return None };
-        let to_float = matches!(self.types.get(to.0 as usize)?, TypeDef::Float);
+        let to_ty = self.types.get(to.0 as usize)?;
+        let to_float = matches!(to_ty, TypeDef::Float);
+        let to_half = matches!(to_ty, TypeDef::Half);
         match self.consts.get(c as usize)?.1 {
             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
                 let b32 = bits as u32;
@@ -2014,11 +2024,100 @@ impl Module {
                 }
                 Some(self.f32(b32))
             }
+            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
+                let b16 = bits as u16;
+                if (b16 & 0x7e00) == 0x7c00 && (b16 & 0x01ff) != 0 {
+                    return None;
+                }
+                Some(self.f16(b16))
+            }
             Const::Float(bits) if self.int_bits(to) == Some(32) => {
                 Some(self.int_const(to, i64::from(bits as i32)))
             }
+            Const::Half(bits) if self.int_bits(to) == Some(16) => {
+                Some(self.int_const(to, i64::from(bits as i16)))
+            }
             Const::Undef => Some(self.undef(to)),
             _ => None,
+        }
+    }
+
+    /// Exact IEEE-754 binary16 -> binary32 bit conversion (including subnormals,
+    /// signed zero, Inf, and quieted NaN).
+    fn f16_bits_to_f32(bits: u16) -> u32 {
+        let sign = u32::from(bits & 0x8000) << 16;
+        let exp = u32::from((bits >> 10) & 0x1F);
+        let frac = u32::from(bits & 0x03FF);
+        if exp == 0 {
+            if frac == 0 {
+                sign
+            } else {
+                let shift = frac.leading_zeros() - 21;
+                let norm_frac = (frac << shift) & 0x03FF;
+                let f32_exp = 127 - 14 - shift;
+                sign | (f32_exp << 23) | (norm_frac << 13)
+            }
+        } else if exp == 31 {
+            if frac == 0 {
+                sign | 0x7F80_0000
+            } else {
+                sign | 0x7FC0_0000 | (frac << 13)
+            }
+        } else {
+            sign | ((exp + 112) << 23) | (frac << 13)
+        }
+    }
+
+    /// Bitmask of bits in `v` (an integer of width `bits`) that are provably 0.
+    fn known_zero_bits(&self, v: V, bits: u32, depth: u32) -> u64 {
+        let all = mask(bits);
+        if let Some((_, k)) = self.int_k(v) {
+            return (!k) & all;
+        }
+        if depth == 0 {
+            return 0;
+        }
+        let V::Inst(j) = v else { return 0 };
+        match self.insts[j as usize].op {
+            Op::Bin(Bin::And, x, y) => {
+                (self.known_zero_bits(x, bits, depth - 1) | self.known_zero_bits(y, bits, depth - 1)) & all
+            }
+            Op::Bin(Bin::Or, x, y) => {
+                self.known_zero_bits(x, bits, depth - 1) & self.known_zero_bits(y, bits, depth - 1)
+            }
+            Op::Bin(Bin::Shl, x, sh) => {
+                if let Some((_, s)) = self.int_k(sh)
+                    && s < u64::from(bits)
+                {
+                    let s = s as u32;
+                    let low = if s == 0 { 0 } else { (1u64 << s) - 1 };
+                    ((self.known_zero_bits(x, bits, depth - 1) << s) | low) & all
+                } else {
+                    0
+                }
+            }
+            Op::Bin(Bin::LShr, x, sh) => {
+                if let Some((_, s)) = self.int_k(sh)
+                    && s < u64::from(bits)
+                {
+                    let s = s as u32;
+                    let hi = all & !mask(bits - s);
+                    ((self.known_zero_bits(x, bits, depth - 1) >> s) | hi) & all
+                } else {
+                    0
+                }
+            }
+            Op::Cast(Cast::ZExt, x) => {
+                if let Some(fb) = self.int_bits(self.type_of(x))
+                    && fb < bits
+                {
+                    let hi = all & !mask(fb);
+                    (self.known_zero_bits(x, fb, depth - 1) | hi) & all
+                } else {
+                    0
+                }
+            }
+            _ => 0,
         }
     }
 
@@ -2239,6 +2338,95 @@ impl Module {
                         };
                         if is_not_of(self, b, a) || is_not_of(self, a, b) {
                             return Some(self.k(ty, bits, 0));
+                        }
+                        if let Some((other, k)) = match (ka, kb) {
+                            (None, Some(k)) => Some((a, k)),
+                            (Some(k), None) => Some((b, k)),
+                            _ => None,
+                        } {
+                            let kz = self.known_zero_bits(other, bits, 4);
+                            let may_be_one = (!kz) & all;
+                            if may_be_one & !k == 0 {
+                                return Some(other);
+                            }
+                            if may_be_one & k == 0 {
+                                return Some(self.k(ty, bits, 0));
+                            }
+                            if let V::Inst(j) = other {
+                                match self.insts[j as usize].op {
+                                    Op::Bin(Bin::And, x, y) => {
+                                        let inner = match (self.int_k(x), self.int_k(y)) {
+                                            (None, Some((_, k2))) => Some((x, k2)),
+                                            (Some((_, k2)), None) => Some((y, k2)),
+                                            _ => None,
+                                        };
+                                        if let Some((base, k2)) = inner {
+                                            let comb = k & k2 & all;
+                                            if comb == 0 {
+                                                return Some(self.k(ty, bits, 0));
+                                            }
+                                            if comb == k2 {
+                                                return Some(other);
+                                            }
+                                            let kc = self.k(ty, bits, comb);
+                                            self.insts[i as usize].op = Op::Bin(Bin::And, base, kc);
+                                            *changed = true;
+                                            return self.simplify(i, changed);
+                                        }
+                                    }
+                                    Op::Bin(Bin::Or, u, v) => {
+                                        let u_live = (!self.known_zero_bits(u, bits, 4)) & all;
+                                        let v_live = (!self.known_zero_bits(v, bits, 4)) & all;
+                                        if (u_live & k) == 0 {
+                                            let kc = self.k(ty, bits, k);
+                                            self.insts[i as usize].op = Op::Bin(Bin::And, v, kc);
+                                            *changed = true;
+                                            return self.simplify(i, changed);
+                                        }
+                                        if (v_live & k) == 0 {
+                                            let kc = self.k(ty, bits, k);
+                                            self.insts[i as usize].op = Op::Bin(Bin::And, u, kc);
+                                            *changed = true;
+                                            return self.simplify(i, changed);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        None
+                    }
+                    Bin::LShr => {
+                        if let Some(sh) = kb
+                            && sh < u64::from(bits)
+                            && let V::Inst(j) = a
+                        {
+                            let sh_u = sh as u32;
+                            match self.insts[j as usize].op {
+                                Op::Bin(Bin::Or, u, v) => {
+                                    let u_live = (!self.known_zero_bits(u, bits, 4)) & all;
+                                    let v_live = (!self.known_zero_bits(v, bits, 4)) & all;
+                                    if (u_live >> sh_u) == 0 {
+                                        self.insts[i as usize].op = Op::Bin(Bin::LShr, v, b);
+                                        *changed = true;
+                                        return self.simplify(i, changed);
+                                    }
+                                    if (v_live >> sh_u) == 0 {
+                                        self.insts[i as usize].op = Op::Bin(Bin::LShr, u, b);
+                                        *changed = true;
+                                        return self.simplify(i, changed);
+                                    }
+                                }
+                                Op::Bin(Bin::Shl, y, sh2)
+                                    if self.int_k(sh2).is_some_and(|(_, s2)| s2 == sh) =>
+                                {
+                                    let km = self.k(ty, bits, all >> sh_u);
+                                    self.insts[i as usize].op = Op::Bin(Bin::And, y, km);
+                                    *changed = true;
+                                    return self.simplify(i, changed);
+                                }
+                                _ => {}
+                            }
                         }
                         None
                     }
@@ -2708,12 +2896,89 @@ impl Module {
                         {
                             return Some(z);
                         }
+                        // Truncating past a mask or an OR whose other side has zero low bits.
+                        if op == Cast::Trunc
+                            && to < 64
+                            && let Some(from_bits) = self.int_bits(from)
+                            && let V::Inst(j) = x
+                        {
+                            let low = mask(to);
+                            match self.insts[j as usize].op {
+                                Op::Bin(Bin::And, u, v) => {
+                                    let inner = match (self.int_k(u), self.int_k(v)) {
+                                        (None, Some((_, k))) if (k & low) == low => Some(u),
+                                        (Some((_, k)), None) if (k & low) == low => Some(v),
+                                        _ => None,
+                                    };
+                                    if let Some(base) = inner {
+                                        self.insts[i as usize].op = Op::Cast(Cast::Trunc, base);
+                                        *changed = true;
+                                        return self.simplify(i, changed);
+                                    }
+                                }
+                                Op::Bin(Bin::Or, u, v) => {
+                                    let u_live = (!self.known_zero_bits(u, from_bits, 4)) & mask(from_bits);
+                                    let v_live = (!self.known_zero_bits(v, from_bits, 4)) & mask(from_bits);
+                                    if (u_live & low) == 0 {
+                                        self.insts[i as usize].op = Op::Cast(Cast::Trunc, v);
+                                        *changed = true;
+                                        return self.simplify(i, changed);
+                                    }
+                                    if (v_live & low) == 0 {
+                                        self.insts[i as usize].op = Op::Cast(Cast::Trunc, u);
+                                        *changed = true;
+                                        return self.simplify(i, changed);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        None
+                    }
+                    Cast::FpExt => {
+                        if matches!(self.types[ty.0 as usize], TypeDef::Float)
+                            && let V::Const(c) = x
+                            && let Const::Half(b16) = self.consts[c as usize].1
+                        {
+                            return Some(self.f32(Self::f16_bits_to_f32(b16)));
+                        }
+                        None
+                    }
+                    Cast::FpTrunc => {
+                        if let Some((Cast::FpExt, z)) = through
+                            && self.type_of(z) == ty
+                        {
+                            return Some(z);
+                        }
                         None
                     }
                     _ => None,
                 }
             }
             Op::Call(f, ref args) => {
+                // dx.op.legacyF16ToF32(131, i32 x) -> f32:
+                // 1) constant-fold compile-time half bit patterns;
+                // 2) cancel ZExt(Bitcast(h: half -> i16)) into native FpExt(h -> f32).
+                if self.funcs[f as usize].name == "dx.op.legacyF16ToF32"
+                    && args.len() == 2
+                    && self.int_k(args[0]).is_some_and(|(_, code)| code == 131)
+                {
+                    let arg = args[1];
+                    if let Some((_, k)) = self.int_k(arg) {
+                        return Some(self.f32(Self::f16_bits_to_f32(k as u16)));
+                    }
+                    if let V::Inst(z_id) = arg
+                        && let Op::Cast(Cast::ZExt, z_src) = self.insts[z_id as usize].op
+                        && let V::Inst(bc_id) = z_src
+                        && let Op::Cast(Cast::Bitcast, h) = self.insts[bc_id as usize].op
+                        && matches!(self.types[self.type_of(h).0 as usize], TypeDef::Half)
+                    {
+                        self.insts[i as usize].op = Op::Cast(Cast::FpExt, h);
+                        *changed = true;
+                        return self.simplify(i, changed);
+                    }
+                    return None;
+                }
                 let (a, b) = self.umin_args(f, args)?;
                 if self.int_bits(ty) != Some(32) {
                     return None;

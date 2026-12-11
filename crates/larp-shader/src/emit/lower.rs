@@ -8148,23 +8148,54 @@ impl<'a> Lower<'a> {
         self.f16_bits(f, rtz)
     }
 
-    fn native_half_bin(&mut self, op: &str, a: V, b: V) -> V {
+    fn half_from_bits(&mut self, bits: V, abs: bool, neg: bool) -> V {
         let c = self.cur;
         let i16 = self.s.m.int(16);
         let half = self.s.half();
-        let [a, b] = [a, b].map(|bits| {
-            let bits = self.s.m.cast(c, Cast::Trunc, bits, i16);
-            self.s.m.cast(c, Cast::Bitcast, bits, half)
-        });
-        let result = match op {
-            "add_f16" => self.s.m.bin(c, Bin::Add, a, b),
-            "sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
-            "subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
-            "mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
-            _ => unreachable!("a native half binary operation"),
-        };
-        let bits = self.s.m.cast(c, Cast::Bitcast, result, i16);
+        let t = self.s.m.cast(c, Cast::Trunc, bits, i16);
+        let mut h = self.s.m.cast(c, Cast::Bitcast, t, half);
+        if abs {
+            h = self.s.op(c, "unary.f16", Attr::ReadNone, half, 6, &[h]);
+        }
+        if neg {
+            let nz = self.s.m.f16(0x8000);
+            h = self.s.m.bin(c, Bin::Sub, nz, h);
+        }
+        h
+    }
+
+    fn bits_from_half(&mut self, mut h: V, omod: u8, clamp: bool) -> V {
+        let c = self.cur;
+        let half = self.s.half();
+        match omod {
+            0 => {}
+            k => {
+                let factor = [0x3C00u16, 0x4000, 0x4400, 0x3800][usize::from(k)];
+                let kf = self.s.m.f16(factor);
+                h = self.s.m.bin(c, Bin::Mul, h, kf);
+            }
+        }
+        if clamp {
+            h = self.s.op(c, "unary.f16", Attr::ReadNone, half, 7, &[h]);
+        }
+        let i16 = self.s.m.int(16);
+        let bits = self.s.m.cast(c, Cast::Bitcast, h, i16);
         self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32)
+    }
+
+    fn half_unary(&mut self, op: u32, a: V) -> V {
+        let half = self.s.half();
+        self.s.op(self.cur, "unary.f16", Attr::ReadNone, half, op, &[a])
+    }
+
+    fn half_binary(&mut self, op: u32, a: V, b: V) -> V {
+        let half = self.s.half();
+        self.s.op(self.cur, "binary.f16", Attr::ReadNone, half, op, &[a, b])
+    }
+
+    fn half_fmad(&mut self, a: V, b: V, acc: V) -> V {
+        let half = self.s.half();
+        self.s.op(self.cur, "tertiary.f16", Attr::ReadNone, half, 46, &[a, b, acc])
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
@@ -8175,6 +8206,12 @@ impl<'a> Lower<'a> {
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         if rtz && f16_rtz_native() {
             return self.f16_bits_rtz_native(f);
+        }
+        if !rtz && native_fp16_enabled() {
+            let c = self.cur;
+            let half = self.s.half();
+            let h = self.s.m.cast(c, Cast::FpTrunc, f, half);
+            return self.bits_from_half(h, 0, false);
         }
         if !rtz {
             // The nearest-even branches below are kept as the reference this
@@ -8383,6 +8420,9 @@ impl<'a> Lower<'a> {
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
         let median = self.binary(35, lo, t);
+        if super::fast_math() {
+            return median;
+        }
         let least = self.binary(36, lo, third);
         let nan_a = self.is_nan_f32(a);
         let nan_b = self.is_nan_f32(b);
@@ -15460,19 +15500,105 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
-        // The f32 FMad path rounds twice. Keep that rounding for f16
-        // multiply-adds, where a native half FMad can cross a tie the other way.
-        if native_fp16_enabled()
-            && self.mode16 == Some(0)
-            && v.omod == 0
-            && !v.clamp
-            && v.abs == 0
-            && v.neg == 0
-            && matches!(name, "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16")
-        {
-            let (a, b) = (self.half_src(inst, 0)?, self.half_src(inst, 1)?);
-            let result = self.native_half_bin(&name[2..], a, b);
-            return self.write_half(inst, result, guard);
+        if native_fp16_enabled() && self.mode16 == Some(0) {
+            let fast_minmax = host_float_bits() & 1 != 0 || super::fast_math();
+            if matches!(name, "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16")
+                || (fast_minmax && matches!(name, "v_max_f16" | "v_min_f16"))
+            {
+                let a = self.half_src(inst, 0)?;
+                let b = self.half_src(inst, 1)?;
+                let a = self.half_from_bits(a, v.abs & 1 != 0, v.neg & 1 != 0);
+                let b = self.half_from_bits(b, v.abs >> 1 & 1 != 0, v.neg >> 1 & 1 != 0);
+                let r = match name {
+                    "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
+                    "v_sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
+                    "v_subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
+                    "v_mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
+                    "v_max_f16" => self.half_binary(35, a, b),
+                    _ => self.half_binary(36, a, b),
+                };
+                let result = self.bits_from_half(r, v.omod, v.clamp);
+                return self.write_half(inst, result, guard);
+            }
+            if matches!(name, "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16")
+                || (fast_minmax && matches!(name, "v_max3_f16" | "v_min3_f16"))
+                || (fast_minmax && super::fast_math() && name == "v_med3_f16")
+            {
+                let a = self.half_src(inst, 0)?;
+                let b = self.half_src(inst, 1)?;
+                let a = self.half_from_bits(a, v.abs & 1 != 0, v.neg & 1 != 0);
+                let b = self.half_from_bits(b, v.abs >> 1 & 1 != 0, v.neg >> 1 & 1 != 0);
+                let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
+                    let Some(Operand::Vector { reg, .. }) = v.dst else {
+                        return Err("an accumulator");
+                    };
+                    let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
+                    let x = if v.opsel >> 3 & 1 != 0 {
+                        let k16 = self.s.m.i32(16);
+                        self.s.m.bin(c, Bin::LShr, x, k16)
+                    } else {
+                        x
+                    };
+                    let m = self.s.m.i32(0xFFFF);
+                    let x = self.s.m.bin(c, Bin::And, x, m);
+                    self.half_from_bits(x, false, false)
+                } else {
+                    let s2 = self.half_src(inst, 2)?;
+                    self.half_from_bits(s2, v.abs >> 2 & 1 != 0, v.neg >> 2 & 1 != 0)
+                };
+                let r = match name {
+                    "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => {
+                        self.half_fmad(a, b, acc)
+                    }
+                    "v_max3_f16" => {
+                        let t = self.half_binary(35, a, b);
+                        self.half_binary(35, t, acc)
+                    }
+                    "v_min3_f16" => {
+                        let t = self.half_binary(36, a, b);
+                        self.half_binary(36, t, acc)
+                    }
+                    _ => {
+                        let lo = self.half_binary(36, a, b);
+                        let hi = self.half_binary(35, a, b);
+                        let t = self.half_binary(36, hi, acc);
+                        self.half_binary(35, lo, t)
+                    }
+                };
+                let result = self.bits_from_half(r, v.omod, v.clamp);
+                return self.write_half(inst, result, guard);
+            }
+            if matches!(
+                name,
+                "v_rcp_f16"
+                    | "v_sqrt_f16"
+                    | "v_rsq_f16"
+                    | "v_log_f16"
+                    | "v_exp_f16"
+                    | "v_trunc_f16"
+                    | "v_floor_f16"
+                    | "v_ceil_f16"
+                    | "v_rndne_f16"
+            ) {
+                let a = self.half_src(inst, 0)?;
+                let a = self.half_from_bits(a, v.abs & 1 != 0, v.neg & 1 != 0);
+                let r = match name {
+                    "v_rcp_f16" => {
+                        let one = self.s.m.f16(0x3C00);
+                        self.s.m.bin(c, Bin::SDiv, one, a)
+                    }
+                    "v_sqrt_f16" => self.half_unary(24, a),
+                    "v_rsq_f16" => self.half_unary(25, a),
+                    "v_log_f16" => self.half_unary(23, a),
+                    "v_exp_f16" => self.half_unary(21, a),
+                    "v_trunc_f16" => self.half_unary(29, a),
+                    "v_floor_f16" => self.half_unary(27, a),
+                    "v_ceil_f16" => self.half_unary(28, a),
+                    _ => self.half_unary(26, a),
+                };
+                let result = self.bits_from_half(r, v.omod, v.clamp);
+                return self.write_half(inst, result, guard);
+            }
         }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
@@ -15767,22 +15893,24 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let f32t = self.s.t.f32;
         let mut halves = Vec::new();
+        let fast_minmax = host_float_bits() & 1 != 0 || super::fast_math();
         let native = native_fp16_enabled()
             && self.mode16 == Some(0)
-            && !v.clamp
-            && v.neg == 0
-            && v.neg_hi == 0
-            && matches!(op, "add_f16" | "mul_f16");
+            && (matches!(op, "add_f16" | "mul_f16" | "fma_f16")
+                || (fast_minmax && matches!(op, "min_f16" | "max_f16")));
         for high in [false, true] {
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;
-                if float && !native {
+                let neg = if high { v.neg_hi } else { v.neg };
+                let is_neg = neg >> k & 1 != 0;
+                if float && native {
+                    xs.push(self.half_from_bits(h, false, is_neg));
+                } else if float {
                     let mut f = self
                         .s
                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
-                    let neg = if high { v.neg_hi } else { v.neg };
-                    if neg >> k & 1 != 0 {
+                    if is_neg {
                         let z = self.s.m.f32(0x8000_0000);
                         f = self.s.m.bin(c, Bin::Sub, z, f);
                     }
@@ -15792,7 +15920,14 @@ impl<'a> Lower<'a> {
                 }
             }
             let r = if native {
-                self.native_half_bin(op, xs[0], xs[1])
+                let h = match op {
+                    "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
+                    "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
+                    "min_f16" => self.half_binary(36, xs[0], xs[1]),
+                    "max_f16" => self.half_binary(35, xs[0], xs[1]),
+                    _ => self.half_fmad(xs[0], xs[1], xs[2]),
+                };
+                self.bits_from_half(h, 0, v.clamp)
             } else if float {
                 let mut f = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
