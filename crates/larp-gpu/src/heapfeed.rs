@@ -1299,8 +1299,8 @@ static DIRECT: OnceLock<Direct> = OnceLock::new();
 
 /// The heap's title range in stripes of `1 << STRIPE_SHIFT` bytes, each
 /// taken by the stripe lock its number modulo [`STRIPES`] names.
-const STRIPE_SHIFT: u32 = 14;
-const STRIPES: usize = 256;
+const STRIPE_SHIFT: u32 = 10;
+const STRIPES: usize = 1024;
 
 #[repr(align(64))]
 struct PadMutex(Mutex<()>);

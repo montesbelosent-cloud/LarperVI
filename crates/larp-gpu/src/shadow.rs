@@ -3809,7 +3809,7 @@ impl Found {
 }
 
 /// Answers a thread keeps at a time.
-const KEPT: usize = 4;
+const KEPT: usize = 32;
 
 larp_core::fast_tls! {
     /// The thread's kept answers and the place of the next one.
@@ -3847,8 +3847,17 @@ fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> 
     let opened = OPENED.load(Ordering::Acquire);
     KEPT_ANSWERS.with_borrow(|(kept, _)| {
         kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
-            .map(|k| f(&k.copy))
+            .find(|k| {
+                k.opened == opened
+                    && k.from <= address
+                    && address < k.until
+                    && end <= k.end
+                    && k.copy.uploaded.as_ref().is_none_or(|o| o.in_class())
+            })
+            .map(|k| {
+                note_small(&k.copy);
+                f(&k.copy)
+            })
     })
 }
 
@@ -4945,12 +4954,15 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             };
             let entry = &map[&key];
             if let Some(shadow) = &entry.shadow {
-                // The fed heap, which is no buffer object's: its copy stands
-                // until the table is opened, and the thread keeps the answer
-                // (under the read lock: the count is the table's as read).
-                if entry.object.is_none() && shadow.fed {
+                let keep_entry = match &entry.object {
+                    None => true,
+                    Some(object) => object.in_class(),
+                };
+                if keep_entry {
                     #[cfg(feature = "diagnostics")]
-                    KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                    if entry.object.is_none() && shadow.fed {
+                        KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                    }
                     keep(Kept {
                         opened: OPENED.load(Ordering::Acquire),
                         from,

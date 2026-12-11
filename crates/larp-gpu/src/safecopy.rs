@@ -145,6 +145,99 @@ std::arch::global_asm!(
     "pop rdi",
     "ret",
     ".seh_endproc",
+    ".p2align 4",
+    ".globl larp_read_in_place_avx2",
+    ".def larp_read_in_place_avx2; .scl 2; .type 32; .endef",
+    ".seh_proc larp_read_in_place_avx2",
+    "larp_read_in_place_avx2:",
+    ".seh_endprologue",
+    ".globl larp_read_in_place_avx2_start",
+    "larp_read_in_place_avx2_start:",
+    "cmp r8, 128",
+    "jb 2f",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "mov rax, rcx",
+    "and rax, 31",
+    "mov r9, 32",
+    "sub r9, rax",
+    "add rcx, r9",
+    "add rdx, r9",
+    "sub r8, r9",
+    "cmp r8, 128",
+    "jb 2f",
+    "1:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqa ymmword ptr [rcx], ymm0",
+    "vmovdqa ymmword ptr [rcx + 32], ymm1",
+    "vmovdqa ymmword ptr [rcx + 64], ymm2",
+    "vmovdqa ymmword ptr [rcx + 96], ymm3",
+    "add rdx, 128",
+    "add rcx, 128",
+    "sub r8, 128",
+    "cmp r8, 128",
+    "jae 1b",
+    "2:",
+    "cmp r8, 32",
+    "jb 4f",
+    "3:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "add rdx, 32",
+    "add rcx, 32",
+    "sub r8, 32",
+    "cmp r8, 32",
+    "jae 3b",
+    "4:",
+    "test r8, r8",
+    "jz 9f",
+    "test r8, 16",
+    "jz 5f",
+    "vmovdqu xmm0, xmmword ptr [rdx]",
+    "vmovdqu xmmword ptr [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "5:",
+    "test r8, 8",
+    "jz 6f",
+    "mov rax, qword ptr [rdx]",
+    "mov qword ptr [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "6:",
+    "test r8, 4",
+    "jz 7f",
+    "mov eax, dword ptr [rdx]",
+    "mov dword ptr [rcx], eax",
+    "add rdx, 4",
+    "add rcx, 4",
+    "7:",
+    "test r8, 2",
+    "jz 8f",
+    "movzx eax, word ptr [rdx]",
+    "mov word ptr [rcx], ax",
+    "add rdx, 2",
+    "add rcx, 2",
+    "8:",
+    "test r8, 1",
+    "jz 9f",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    "9:",
+    ".globl larp_read_in_place_avx2_end",
+    "larp_read_in_place_avx2_end:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_read_in_place_avx2_fault",
+    "larp_read_in_place_avx2_fault:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    ".seh_endproc",
 );
 
 /// Up to 1 KiB, the SSE2 leaf routine avoids `rep movsb` startup and
@@ -163,12 +256,34 @@ unsafe extern "C" {
     /// if a page faulted (part of `dst` may be written). `src` and `dst` must
     /// not overlap (forward copy, not `memmove`-safe).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    /// Leaf AVX2 aligned-destination copy (`4x32B` stores/iter) for `>= 128`
+    /// bytes, accelerating writes to write-combining GPU/upload memory.
+    fn larp_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// Faulting-instruction ranges and their failure return addresses.
     static larp_read_in_place_small_start: u8;
     static larp_read_in_place_small_end: u8;
     static larp_read_in_place_small_fault: u8;
+    static larp_read_in_place_avx2_start: u8;
+    static larp_read_in_place_avx2_end: u8;
+    static larp_read_in_place_avx2_fault: u8;
     static larp_read_in_place_at: u8;
     static larp_read_in_place_fault: u8;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avx2() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static CACHED: AtomicU8 = AtomicU8::new(0);
+    match CACHED.load(Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let yes = std::arch::is_x86_feature_detected!("avx2");
+            CACHED.store(if yes { 2 } else { 1 }, Relaxed);
+            yes
+        }
+    }
 }
 
 /// Copies `len` bytes forward from `src` to `dst` under the VEH backstop.
@@ -183,7 +298,9 @@ unsafe fn read_in_place(dst: *mut u8, src: *const u8, len: usize) -> bool {
     // SAFETY: caller guarantees `dst` is writable for `len` bytes, `src` and
     // `dst` do not overlap, and VEH is installed.
     unsafe {
-        if len <= SMALL_COPY_MAX {
+        if len >= 128 && has_avx2() {
+            larp_read_in_place_avx2(dst, src, len) == 0
+        } else if len <= SMALL_COPY_MAX {
             larp_read_in_place_small(dst, src, len) == 0
         } else {
             larp_read_in_place(dst, src, len) == 0
@@ -214,6 +331,12 @@ fn install() {
                 // Not expected (the source is known readable, the destination
                 // is ours): the kernel reads the range, as it would have.
                 context.Rip = std::ptr::addr_of!(larp_read_in_place_small_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            let avx_start = std::ptr::addr_of!(larp_read_in_place_avx2_start) as usize;
+            let avx_end = std::ptr::addr_of!(larp_read_in_place_avx2_end) as usize;
+            if (avx_start..avx_end).contains(&rip) {
+                context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             if rip == std::ptr::addr_of!(larp_read_in_place_at) as usize {
