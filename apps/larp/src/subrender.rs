@@ -1027,3 +1027,31 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    #[test]
+    fn slots_are_taken_lowest_first_until_none_is_left_and_given_back() {
+        let free = AtomicU32::new((1 << AsyncContexts::ALL) - 1);
+        for slot in 0..AsyncContexts::ALL as u32 {
+            assert_eq!(take_slot(&free), Some(slot));
+        }
+        assert_eq!(take_slot(&free), None);
+        give_slot(&free, 6);
+        give_slot(&free, u32::MAX);
+        assert_eq!(take_slot(&free), Some(6));
+        assert_eq!(take_slot(&free), None);
+    }
+
+    #[test]
+    fn eight_recording_threads_have_a_slot_for_every_context() {
+        // Two contexts for each thread, and the render thread's two.
+        assert!(Tracks::ALL >= 8 * 2 + 2);
+        assert!(AsyncContexts::ALL > 8);
+        // Code with the count in it takes a record's length as subresources * 3 << 6.
+        assert_eq!(Tracks::ALL * 8, 3 << 6);
+    }
+}
