@@ -117,9 +117,16 @@ impl Gate {
         unsafe { if all { WakeByAddressAll(address) } else { WakeByAddressSingle(address) } };
     }
 
-    /// Waits for the event, at most `timeout_ms` (`Some(false)`); `None` if
-    /// it is the host's, or becomes the host's meanwhile.
-    fn wait(&self, timeout_ms: u32) -> Option<bool> {
+    /// Waits for the event, at most `timeout_ms`. `look` asks the host's
+    /// object, and takes its signal if it is set; it is called after a sleep
+    /// of [`LOOK_FIRST_MS`] that doubles up to [`LOOK_MOST_MS`], and before
+    /// the wait ends without a signal.
+    ///
+    /// The thread counts as waiting from its first look at the word until it
+    /// leaves, also while it looks at the host's object: two sets in that
+    /// time are one that lets it go and one for the next wait, as they are
+    /// for a thread that waits for the host's event.
+    fn wait(&self, timeout_ms: u32, mut look: impl FnMut() -> bool) -> Came {
         let came = self.change(|g| match g {
             g if g & LIVE == 0 => None,
             g if g & SET != 0 => Some(g & !SET),
@@ -127,34 +134,65 @@ impl Gate {
             _ => None,
         });
         match came {
-            Err(g) if g & LIVE == 0 => return None,
-            Err(_) => return Some(false),
-            Ok(g) if g & SET != 0 => return Some(true),
+            Err(g) if g & LIVE == 0 => return Came::ToTheHost,
+            Err(_) if look() => return Came::FromTheHost { spare: false },
+            Err(_) => return Came::Not,
+            Ok(g) if g & SET != 0 => return Came::Here,
             Ok(_) => {}
         }
-        let until = (timeout_ms != INFINITE).then(|| Instant::now() + Duration::from_millis(timeout_ms.into()));
+        let now = Instant::now();
+        let until = (timeout_ms != INFINITE).then(|| now + Duration::from_millis(timeout_ms.into()));
+        let mut pause = Duration::from_millis(LOOK_FIRST_MS.into());
+        let mut next_look = now + pause;
+        let mut over = false;
         loop {
-            let left = match until.map(|until| until.saturating_duration_since(Instant::now())) {
-                None => INFINITE,
-                Some(left) => left.as_micros().div_ceil(1000) as u32,
-            };
             let left_with = self.change(|g| match threads(g).1 {
                 // Let go: both counts go down.
                 1.. => Some(g - LET_GO - WAITING),
-                _ if g & LIVE == 0 || left == 0 => Some(g - WAITING),
+                _ if g & LIVE == 0 || over => Some(g - WAITING),
                 _ => None,
             });
-            match left_with {
-                Ok(g) if threads(g).1 != 0 => return Some(true),
-                Ok(g) if g & LIVE == 0 => return None,
-                Ok(_) => return Some(false),
-                // SAFETY: the slots are static. Sleeps only while the word is
-                // what was just found to let this thread wait on.
-                Err(g) => unsafe {
-                    WaitOnAddress(self.0.as_ptr().cast_const().cast(), ptr::from_ref(&g).cast(), size_of::<u64>(), left);
-                },
+            let g = match left_with {
+                Ok(g) if threads(g).1 != 0 => return Came::Here,
+                Ok(g) if g & LIVE == 0 => return Came::ToTheHost,
+                Ok(_) => return Came::Not,
+                Err(g) => g,
+            };
+            let now = Instant::now();
+            let ends = until.is_some_and(|until| until <= now);
+            if ends || next_look <= now {
+                if look() {
+                    return Came::FromTheHost { spare: self.leave_with_the_hosts() };
+                }
+                // One more look at the word, then the wait is over.
+                over = ends;
+                pause = (pause * 2).min(Duration::from_millis(LOOK_MOST_MS.into()));
+                next_look = Instant::now() + pause;
+                continue;
+            }
+            let sleep = until.map_or(next_look, |until| until.min(next_look)) - now;
+            // SAFETY: the slots are static. Sleeps only while the word is
+            // what was just found to let this thread wait on.
+            unsafe {
+                WaitOnAddress(
+                    self.0.as_ptr().cast_const().cast(),
+                    ptr::from_ref(&g).cast(),
+                    size_of::<u64>(),
+                    sleep.as_micros().div_ceil(1000) as u32,
+                );
             }
         }
+    }
+
+    /// A waiting thread leaves with a signal of the host's object. Whether a
+    /// set here had let it go as well, with no other thread to take that: it
+    /// is a signal for the next wait then.
+    fn leave_with_the_hosts(&self) -> bool {
+        let spare = |g| {
+            let (waiting, let_go) = threads(g);
+            let_go == waiting
+        };
+        self.change(|g| Some(if spare(g) { g - LET_GO - WAITING } else { g - WAITING })).is_ok_and(spare)
     }
 
     /// Sets the event; `false` if it is the host's.
@@ -187,6 +225,20 @@ impl Gate {
         self.wake(true);
         was.is_ok_and(|g| g & SET != 0)
     }
+}
+
+/// How a wait in a [`Gate`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Came {
+    /// With a signal given here.
+    Here,
+    /// With one of the host's object; `spare` if one given here is left over
+    /// besides, for the next wait.
+    FromTheHost { spare: bool },
+    /// The time is over.
+    Not,
+    /// The event is the host's: the wait is to go on there.
+    ToTheHost,
 }
 
 /// What [`Slot::post`] refuses.
@@ -359,27 +411,20 @@ pub(super) fn wait(handle: HANDLE, timeout_ms: u32) -> Option<u32> {
 /// [`Slot::wait`] for the event `handle`, which code that is not the title's
 /// may set too (the module docs).
 fn wait_event(slot: &Slot, handle: HANDLE, timeout_ms: u32) -> Option<bool> {
-    let began = Instant::now();
-    let mut look = LOOK_FIRST_MS;
-    loop {
-        let left = match timeout_ms {
-            INFINITE => INFINITE,
-            ms => ms.saturating_sub(began.elapsed().as_millis().min(u32::MAX as u128) as u32),
-        };
-        if slot.gate.wait(left.min(look))? {
-            return Some(true);
-        }
-        // SAFETY: the title's handle.
-        if unsafe { host_wait_for_single_object(handle, 0) } == WAIT_OBJECT_0 {
-            // This wait has taken that signal; what is set here besides is
-            // the next one's.
+    // SAFETY: the title's handle.
+    let look = || unsafe { host_wait_for_single_object(handle, 0) } == WAIT_OBJECT_0;
+    match slot.gate.wait(timeout_ms, look) {
+        Came::Here => Some(true),
+        Came::Not => Some(false),
+        Came::ToTheHost => None,
+        Came::FromTheHost { spare } => {
             hand_over(handle);
-            return Some(true);
+            if spare {
+                // SAFETY: the title's handle.
+                unsafe { host_set_event(handle) };
+            }
+            Some(true)
         }
-        if left <= look {
-            return Some(false);
-        }
-        look = (look * 2).min(LOOK_MOST_MS);
     }
 }
 
@@ -693,6 +738,41 @@ mod tests {
             assert_eq!(wait(handle as HANDLE, 0), Some(WAIT_TIMEOUT));
             CloseHandle(handle as HANDLE);
         }
+    }
+
+    /// An event's gate, kept here and not set.
+    fn gate() -> Gate {
+        Gate(AtomicU64::new(LIVE))
+    }
+
+    #[test]
+    fn two_sets_while_a_wait_looks_at_the_host_end_two_waits() {
+        let gate = gate();
+        let mut looks = 0;
+        let came = gate.wait(INFINITE, || {
+            looks += 1;
+            assert!(gate.set() && gate.set());
+            false
+        });
+        assert_eq!((came, looks), (Came::Here, 1));
+        assert_eq!(gate.wait(0, || false), Came::Here);
+        assert_eq!(gate.wait(0, || false), Came::Not);
+        // Also in the look a wait ends with.
+        let came = gate.wait(1, || gate.set() && gate.set() && false);
+        assert_eq!((came, gate.wait(0, || false)), (Came::Here, Came::Here));
+        assert_eq!(gate.0.load(Ordering::SeqCst), LIVE);
+    }
+
+    #[test]
+    fn a_set_beside_one_of_the_hosts_is_for_the_next_wait() {
+        let gate = gate();
+        assert_eq!(gate.wait(INFINITE, || true), Came::FromTheHost { spare: false });
+        assert_eq!(gate.wait(INFINITE, || gate.set()), Came::FromTheHost { spare: true });
+        assert_eq!(gate.0.load(Ordering::SeqCst), LIVE);
+        // Another thread waits: the set lets that one go.
+        gate.0.fetch_add(WAITING, Ordering::SeqCst);
+        assert_eq!(gate.wait(INFINITE, || gate.set()), Came::FromTheHost { spare: false });
+        assert_eq!(gate.0.load(Ordering::SeqCst), LIVE + LET_GO + WAITING);
     }
 
     #[test]
