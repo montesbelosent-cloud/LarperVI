@@ -152,6 +152,83 @@ pub struct Particles {
     pub uses: &'static [(usize, usize)],
 }
 
+/// What the title keeps per "track slot" of a context (`ctx+0x12190`), so
+/// that it has more than the build's [`Tracks::BUILT`]: async compute needs
+/// two for each recording thread and one for the render thread, and a
+/// context that gets none indexes everything below with -1.
+///
+/// - The free slots are a 16-bit mask, taken from in one function and given
+///   back to in another, each called at one place.
+/// - Static arrays have an element per slot, addressed only by it.
+/// - A texture's state record holds a `u32` per slot at +0x50, the number of
+///   subresources at +0x80, eight bytes per slot and subresource from +0x84
+///   and, for a target, its clear value behind those. Code with the slot
+///   count in it computes that length as `count * 3 << 5` (twelve slots),
+///   so a shift of 6 makes it twenty-four. The `u32`s of the added slots
+///   lie behind the clear value.
+#[derive(Debug, Clone, Copy)]
+pub struct Tracks {
+    /// The static arrays: where, an element's size, and how many
+    /// instructions address it. All are zero in the image.
+    pub arrays: &'static [(usize, usize, u32)],
+    pub contexts: AsyncContexts,
+    /// The calls of the function that takes a slot and the one that gives
+    /// it back (the context).
+    pub take: crate::mips::CallSite,
+    pub give: crate::mips::CallSite,
+    /// `shl reg, 5`: the length of the states of all slots.
+    pub lengths: [Site; 6],
+    /// Where a record is allocated: `lea eax, [rdi*4]` (the subresources by
+    /// the slots, before `* 3`), and the two sizes, of which the
+    /// displacement is the last four bytes.
+    pub scale: Site,
+    pub sizes: [Site; 2],
+    /// The instructions that address a record's `u32` by the slot: the
+    /// loads into ebx (record r13, slot rbp) and r13d (r14, r15), then the
+    /// stores of esi (r13, rbp), ebp (r14, r15), edx (r10, rax) and edx
+    /// (r8, rax).
+    pub seen: [Site; 6],
+}
+
+/// The numbers of async compute's contexts: one for the render thread and
+/// one for each recording thread, behind the recording threads' own (0 to
+/// 4), so 5 to 10 in the build, from a mask of six bits.
+#[derive(Debug, Clone, Copy)]
+pub struct AsyncContexts {
+    /// The call that tells a context its number (its part at +0x12300, the
+    /// number), and the call that ends that part, before which the title
+    /// gave the number back to its mask.
+    pub begin: crate::mips::CallSite,
+    pub end: crate::mips::CallSite,
+    /// The static array of eight bytes for each number from 0, all ones:
+    /// where, and the instructions that address it.
+    pub last: (usize, u32),
+    /// In the async queue object's constructor, `mov ecx, size` before the
+    /// allocation of an element for each number, and an element's size. The
+    /// object has their address at `elements_at` and their count, a `u32`,
+    /// at `count_at`.
+    pub elements: Site,
+    pub element: usize,
+    pub elements_at: usize,
+    pub count_at: usize,
+}
+
+impl AsyncContexts {
+    /// The first number, the build's count, and the count for eight
+    /// recording threads.
+    pub const FIRST: usize = 5;
+    pub const BUILT: usize = 6;
+    pub const ALL: usize = 9;
+}
+
+impl Tracks {
+    /// The build's slots, and the slots with the lengths doubled.
+    pub const BUILT: usize = 12;
+    pub const ALL: usize = 24;
+    /// Behind a record's states: the clear value, then the added `u32`s.
+    pub const TAIL: usize = 0x10 + (Self::ALL - Self::BUILT) * 4;
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Subrender {
     pub tables: &'static [Table],
@@ -183,6 +260,7 @@ pub struct Subrender {
     pub rank_bounds: [Site; 3],
     /// `mov byte [g_rdev_async_compute_enabled_q], 1`.
     pub async_compute: Site,
+    pub tracks: Tracks,
     pub async_queue: AsyncQueue,
     /// `mov byte [mask], 0x1F`: a bit for each recording thread's context,
     /// which takes its "queue slot" (`ctx+0x12300`) from this mask when it
@@ -245,6 +323,54 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
         Site { rva: 0x4DE_B657, old: &[0x48, 0x83, 0xF8, 0x04] },
     ],
     async_compute: Site { rva: 0x19F_4F78, old: &[0xC6, 0x05, 0xDA, 0xE9, 0xF4, 0x08, 0x01] },
+    tracks: Tracks {
+        arrays: &[
+            (0x75E_7EC0, 8, 2),
+            (0x75E_7F20, 8, 2),
+            (0x75E_8F34, 4, 5),
+            (0x75E_8F80, 0x80, 5),
+            (0x75E_9580, 0x1E0, 5),
+            (0x766_3CF0, 0x288, 2),
+            (0x918_8C70, 8, 3),
+            (0x91A_C980, 8, 8),
+            (0x9AB_3B80, 4, 92),
+            (0x9AB_3BB0, 4, 81),
+            (0x9AB_3BE0, 4, 80),
+            (0x9AB_3C10, 8, 78),
+        ],
+        contexts: AsyncContexts {
+            begin: CallSite { rva: 0x1C2_B7EF, bytes: [0xE8, 0x6C, 0xA7, 0x34, 0x00] },
+            end: CallSite { rva: 0x247_53D2, bytes: [0xE8, 0x19, 0x00, 0x00, 0x00] },
+            last: (0x75D_F050, 13),
+            elements: Site { rva: 0x247_A6E1, old: &[0xB9, 0x60, 0x0C, 0x00, 0x00] },
+            element: 0x210,
+            elements_at: 0x18,
+            count_at: 0x24,
+        },
+        take: CallSite { rva: 0x1B4_D8F8, bytes: [0xE8, 0xB3, 0x48, 0x36, 0x04] },
+        give: CallSite { rva: 0x247_517E, bytes: [0xE8, 0x3D, 0x00, 0x00, 0x00] },
+        lengths: [
+            Site { rva: 0x16_4EA7, old: &[0xC1, 0xE2, 0x05] },
+            Site { rva: 0x48_D9BB, old: &[0xC1, 0xE2, 0x05] },
+            Site { rva: 0x193_E0A9, old: &[0xC1, 0xE1, 0x05] },
+            Site { rva: 0x193_E0DE, old: &[0xC1, 0xE1, 0x05] },
+            Site { rva: 0x50A_62BE, old: &[0xC1, 0xE1, 0x05] },
+            Site { rva: 0x50A_646C, old: &[0xC1, 0xE1, 0x05] },
+        ],
+        scale: Site { rva: 0x48_D845, old: &[0x8D, 0x04, 0xBD, 0x00, 0x00, 0x00, 0x00] },
+        sizes: [
+            Site { rva: 0x48_D84F, old: &[0x48, 0x8D, 0x14, 0xC5, 0x84, 0x00, 0x00, 0x00] },
+            Site { rva: 0x48_D857, old: &[0x48, 0x8D, 0x04, 0xC5, 0x87, 0x00, 0x00, 0x00] },
+        ],
+        seen: [
+            Site { rva: 0x4DB_D748, old: &[0x41, 0x8B, 0x5C, 0xAD, 0x50] },
+            Site { rva: 0x4DB_E4EA, old: &[0x47, 0x8B, 0x6C, 0xBE, 0x50] },
+            Site { rva: 0x4DB_D7F2, old: &[0x41, 0x89, 0x74, 0xAD, 0x50] },
+            Site { rva: 0x4DB_E584, old: &[0x43, 0x89, 0x6C, 0xBE, 0x50] },
+            Site { rva: 0x153_31EE, old: &[0x41, 0x89, 0x54, 0x82, 0x50] },
+            Site { rva: 0x153_3215, old: &[0x41, 0x89, 0x54, 0x80, 0x50] },
+        ],
+    },
     context_slots: Site { rva: 0x247_0CE4, old: &[0xC6, 0x05, 0x91, 0xCE, 0x16, 0x05, 0x1F] },
     track_slots: [
         Site { rva: 0x4DB_D74D, old: &[0x4D, 0x8B, 0x64, 0xFD, 0x00] },
