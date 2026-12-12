@@ -31,7 +31,6 @@
 //! sleeps on. Every post is still taken by exactly one wait.
 #![allow(non_snake_case)]
 
-use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -46,15 +45,15 @@ use windows_sys::Win32::System::Threading::{
     CreateEventA as host_create_event_a, CreateEventW as host_create_event, CreateSemaphoreExW as host_create_semaphore_ex,
     INFINITE, ReleaseSemaphore as host_release_semaphore, ResetEvent as host_reset_event, SetEvent as host_set_event,
     WaitForMultipleObjects as host_wait_for_multiple_objects, WaitForSingleObject as host_wait_for_single_object,
-    WaitOnAddress, WakeByAddressAll, WakeByAddressSingle,
 };
 
+use super::parking;
 use crate::{HleExport, hle_export};
 
 /// Whether the title's semaphores and events are kept here.
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_USER_EVENTS"))
+    *ON.get_or_init(|| larp_core::switch::on("LARP_USER_EVENTS") && parking::available())
 }
 
 /// Set in a slot's word while the semaphore is kept here; the other bits are
@@ -112,9 +111,7 @@ impl Gate {
     }
 
     fn wake(&self, all: bool) {
-        let address = self.0.as_ptr().cast_const().cast();
-        // SAFETY: the address is only a key.
-        unsafe { if all { WakeByAddressAll(address) } else { WakeByAddressSingle(address) } };
+        parking::wake(self.0.as_ptr() as usize, all);
     }
 
     /// Waits for the event, at most `timeout_ms`. `look` asks the host's
@@ -171,16 +168,10 @@ impl Gate {
                 continue;
             }
             let sleep = until.map_or(next_look, |until| until.min(next_look)) - now;
-            // SAFETY: the slots are static. Sleeps only while the word is
-            // what was just found to let this thread wait on.
-            unsafe {
-                WaitOnAddress(
-                    self.0.as_ptr().cast_const().cast(),
-                    ptr::from_ref(&g).cast(),
-                    size_of::<u64>(),
-                    sleep.as_micros().div_ceil(1000) as u32,
-                );
-            }
+            // Sleeps only while the word is what was just found to let this
+            // thread wait on.
+            let still = || self.0.load(Ordering::SeqCst) == g;
+            parking::sleep(self.0.as_ptr() as usize, still, sleep.as_micros().div_ceil(1000) as u32);
         }
     }
 
@@ -255,8 +246,8 @@ impl Slot {
         Slot { word: AtomicU32::new(0), sleeping: AtomicU32::new(0), most: AtomicU32::new(0), event: AtomicBool::new(false), gate: Gate(AtomicU64::new(0)) }
     }
 
-    fn address(&self) -> *const c_void {
-        self.word.as_ptr().cast_const().cast()
+    fn address(&self) -> usize {
+        self.word.as_ptr() as usize
     }
 
     fn ours(&self) -> bool {
@@ -316,9 +307,8 @@ impl Slot {
                 // Rounded up: a sleep of 0 ms would be a spin.
                 Some(left) => left.as_micros().div_ceil(1000) as u32,
             };
-            // SAFETY: the slots are static. Sleeps only while the word is
-            // exactly a count of 0 kept here.
-            unsafe { WaitOnAddress(self.address(), ptr::from_ref(&OURS).cast(), size_of::<u32>(), left) };
+            // Sleeps only while the word is exactly a count of 0 kept here.
+            parking::sleep(self.address(), || self.word.load(Ordering::SeqCst) == OURS, left);
         };
         self.sleeping.fetch_sub(1, Ordering::SeqCst);
         got
@@ -346,12 +336,10 @@ impl Slot {
         };
         let sleeping = self.sleeping.load(Ordering::SeqCst);
         if sleeping != 0 && sleeping <= count as u32 {
-            // SAFETY: the address is only a key.
-            unsafe { WakeByAddressAll(self.address()) };
+            parking::wake(self.address(), true);
         } else if sleeping != 0 {
             for _ in 0..count {
-                // SAFETY: as above.
-                unsafe { WakeByAddressSingle(self.address()) };
+                parking::wake(self.address(), false);
             }
         }
         Some(Ok(before as i32))
@@ -367,8 +355,7 @@ impl Slot {
         if self.event.load(Ordering::Relaxed) {
             return (word & OURS != 0).then(|| self.gate.hand_over().into());
         }
-        // SAFETY: the address is only a key.
-        unsafe { WakeByAddressAll(self.address()) };
+        parking::wake(self.address(), true);
         (word & OURS != 0).then_some(word & !OURS)
     }
 }

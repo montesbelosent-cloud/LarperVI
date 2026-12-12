@@ -22,6 +22,7 @@ pub mod lifecycle;
 pub mod media;
 pub mod net;
 pub mod placement;
+pub mod parking;
 pub mod semaphores;
 pub mod speech;
 pub mod storage;
