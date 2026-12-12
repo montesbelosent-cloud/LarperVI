@@ -333,24 +333,36 @@ fn spare_state() -> crate::draw::State {
     SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
 }
 
-/// A host list that has run and was given back ([`IDLE`]), if one is kept.
-fn idle_list() -> Option<crate::host::HostList> {
+/// The host queue the title's list `this` goes to, by its kind.
+fn host_queue(this: This) -> usize {
+    if this.is_null() {
+        return crate::queues::GRAPHICS;
+    }
+    // SAFETY: one of our lists; its kind never changes.
+    crate::queues::for_kind(unsafe { (*this.cast::<List>()).kind })
+}
+
+/// A host list for host queue `queue` that has run and was given back
+/// ([`IDLE`]), if one is kept.
+fn idle_list(queue: usize) -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Idle(list, bytes) = idle.0.pop()?;
+    let compute = crate::allocators::for_queue(queue) == crate::allocators::COMPUTE;
+    let at = idle.0.iter().rposition(|Idle(list, _)| list.is_compute() == compute)?;
+    let Idle(list, bytes) = idle.0.swap_remove(at);
     idle.1 -= bytes;
     Some(list)
 }
 
 /// A host list open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<crate::host::HostList> {
-    match idle_list() {
+fn fresh_list(queue: usize) -> Option<crate::host::HostList> {
+    match idle_list(queue) {
         Some(list) => {
             list.open();
             Some(list)
         }
         None => crate::host::host().and_then(|h| {
-            let mut list = h.new_list().ok()?;
+            let mut list = h.new_list_for(queue).ok()?;
             list.mark_title();
             Some(list)
         }),
@@ -361,10 +373,10 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| {
+fn spare_list(queue: usize) -> Option<crate::host::HostList> {
+    idle_list(queue).or_else(|| {
         crate::host::host().and_then(|h| {
-            let mut list = h.new_closed_list().ok()?;
+            let mut list = h.new_closed_list_for(queue).ok()?;
             list.mark_title();
             Some(list)
         })
@@ -486,7 +498,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 /// list too ([`end_at_write`]), so that a waiter goes behind what was
 /// recorded before the write and nothing after it.
 fn cut(this: This, wait: ValueWait) {
-    cut_with(this, wait, crate::pix::forward_enabled(), fresh_list);
+    let queue = host_queue(this);
+    cut_with(this, wait, crate::pix::forward_enabled(), || fresh_list(queue));
 }
 
 fn cut_with(
@@ -588,13 +601,14 @@ fn waited(address: u64, bytes: usize) -> bool {
 /// places. Without a new host list the write stays in the host list it was
 /// recorded in and counts when that one has run (said once, counted).
 fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
+    let queue = host_queue(this);
     end_at_write_with(
         this,
         address,
         what,
         bytes,
         crate::pix::forward_enabled(),
-        fresh_list,
+        || fresh_list(queue),
     );
 }
 
@@ -718,7 +732,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        let Some(fresh) = spare_list(host_queue(this)) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -813,7 +827,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        let Some(fresh) = spare_list(host_queue(this)) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -928,7 +942,7 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        host: crate::host::host().and_then(|h| match h.new_list() {
+        host: crate::host::host().and_then(|h| match h.new_list_for(crate::queues::for_kind(kind)) {
             Ok(mut list) => {
                 list.mark_title();
                 Some(list)

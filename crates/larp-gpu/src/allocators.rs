@@ -31,19 +31,28 @@ use std::sync::{Arc, Mutex, Weak};
 use windows::Win32::Graphics::Direct3D12::*;
 
 /// The kinds of allocator: for direct lists (both host queues run them,
-/// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
+/// unless the compute queue has a type of its own) and for the copy queue's.
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
+/// For the compute queue's lists, where that is a host queue of its own type
+/// (`crate::queues::compute_type`).
+pub(crate) const COMPUTE: usize = 2;
+const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] =
+    [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_COMPUTE];
+
+/// The kind of the layer's own lists in a submission to host queue `queue`.
+pub(crate) fn for_queue(queue: usize) -> usize {
+    if queue == crate::queues::COMPUTE && crate::queues::async_compute() { COMPUTE } else { DIRECT }
+}
 
 /// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
 struct Home<T> {
-    by_kind: Mutex<[Vec<T>; 2]>,
+    by_kind: Mutex<[Vec<T>; 3]>,
 }
 
 impl<T> Home<T> {
     fn new() -> Self {
-        Self { by_kind: Mutex::new([Vec::new(), Vec::new()]) }
+        Self { by_kind: Mutex::new([Vec::new(), Vec::new(), Vec::new()]) }
     }
 
     fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) {
@@ -61,7 +70,7 @@ impl<T> Home<T> {
 
     fn drain_all(&self, free_count: &AtomicUsize) -> Vec<T> {
         let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
-        let mut drained = Vec::with_capacity(by_kind[DIRECT].len() + by_kind[COPY].len());
+        let mut drained = Vec::with_capacity(by_kind.iter().map(Vec::len).sum());
         for q in &mut *by_kind {
             free_count.fetch_sub(q.len(), Relaxed);
             drained.append(q);
@@ -117,6 +126,11 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
+    /// The kind of its allocator.
+    pub(crate) fn kind(&self) -> usize {
+        self.pooled.kind
+    }
+
     /// The list was closed: the allocator may take another list.
     pub(crate) fn closed(&self) {
         if self.recording.swap(false, Relaxed) {
@@ -163,7 +177,7 @@ fn free(pooled: Arc<Pooled>) {
 /// A thread's allocators for the frame, by kind, and its affine free pool.
 struct Taken {
     frame: u64,
-    by_kind: [Vec<Arc<Pooled>>; 2],
+    by_kind: [Vec<Arc<Pooled>>; 3],
     home: Option<Arc<Home<Arc<Pooled>>>>,
 }
 
@@ -263,7 +277,7 @@ impl Drop for Taken {
 
 thread_local! {
     static TAKEN: RefCell<Taken> = const {
-        RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()], home: None })
+        RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()], home: None })
     };
 }
 
@@ -331,7 +345,7 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::empty());
             };
-            crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
+            crate::made::at(["command allocator", "copy command allocator", "compute command allocator"][kind], 0);
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);

@@ -35,10 +35,12 @@
 //!    done right after its last (`larp_loader::call_after`): the same
 //!    call, or a copy of the last element where the title makes them alike.
 //!
-//! Async compute is turned off by the title's own switch: each recording
-//! thread would have a second context for it, and the title has twelve
-//! track slots for all its contexts (the render thread's and five threads'
-//! two each are eleven).
+//! Async compute: each recording thread has a second context for it, and the
+//! title has twelve track slots for all its contexts (the render thread's and
+//! five threads' two each are eleven) and six numbers for the second ones.
+//! With `LARP_ASYNC_COMPUTE=1` both are made enough for eight threads
+//! (`place_tracks`); without it async compute is turned off by the title's
+//! own switch.
 //!
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
@@ -46,7 +48,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use larp_game::subrender::{Act, By, Fill, Subrender, Table};
+use larp_game::subrender::{Act, AsyncContexts, By, Fill, Subrender, Table, Tracks};
 
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
@@ -687,6 +689,17 @@ extern "system" fn async_queue(this: usize, b: usize, c: usize, d: usize) -> usi
     unsafe {
         let constructor: extern "system" fn(usize, usize, usize, usize) -> usize = std::mem::transmute(target);
         let result = constructor(this, b, c, d);
+        if tracks_wide() {
+            // The added contexts' elements start as the build's last, which
+            // the constructor has just made, like the others.
+            let c = &live.table.tracks.contexts;
+            let elements = *((this + c.elements_at) as *const usize);
+            let last = (elements + (AsyncContexts::BUILT - 1) * c.element) as *const u8;
+            for k in AsyncContexts::BUILT..AsyncContexts::ALL {
+                std::ptr::copy_nonoverlapping(last, (elements + k * c.element) as *mut u8, c.element);
+            }
+            ((this + c.count_at) as *mut u32).write(AsyncContexts::ALL as u32);
+        }
         let create: extern "system" fn() -> usize = std::mem::transmute(live.base + q.event_create);
         for slot in BUILT + 1..(async_queue_size(live.table) - q.events_at) / 8 {
             ((this + q.events_at + slot * 8) as *mut usize).write(create());
@@ -758,6 +771,22 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         .tables
         .iter()
         .map(|t| larp_loader::Moved { rva: t.rva as u32, len: t.len as u32, room: room(t, highest) as u32, sites: t.sites, extra: t.extra, fields: t.fields })
+        .chain(s.tracks.arrays.iter().filter(|_| tracks_wide()).map(|&(rva, stride, sites)| larp_loader::Moved {
+            rva: rva as u32,
+            len: (stride * Tracks::BUILT) as u32,
+            room: (stride * Tracks::ALL) as u32,
+            sites,
+            extra: &[],
+            fields: &[],
+        }))
+        .chain(Some(s.tracks.contexts.last).filter(|_| tracks_wide()).map(|(rva, sites)| larp_loader::Moved {
+            rva: rva as u32,
+            len: (8 * (AsyncContexts::FIRST + AsyncContexts::BUILT)) as u32,
+            room: (8 * (AsyncContexts::FIRST + AsyncContexts::ALL)) as u32,
+            sites,
+            extra: &[],
+            fields: &[],
+        }))
         .collect();
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; no title code has run and no hook is placed.
@@ -778,12 +807,216 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         }
     }
 
+    if tracks_wide()
+        && let Some(&last) = live.homes.last()
+    {
+        let built = 8 * (AsyncContexts::FIRST + AsyncContexts::BUILT);
+        // SAFETY: the added elements of an array of ours, moved above.
+        unsafe { std::ptr::write_bytes((last + built) as *mut u8, 0xFF, 8 * (AsyncContexts::ALL - AsyncContexts::BUILT)) };
+    }
+
     match place(s, base, tls, threads) {
         Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute {}",
+            if tracks_wide() { "on" } else { "off" }
         ),
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
+}
+
+/// `LARP_ASYNC_COMPUTE=1`: the title keeps its async compute beside the
+/// added threads, with track slots for all their contexts
+/// (`larp_game::subrender::Tracks`). The host runs it on a compute queue
+/// (`larp_gpu` `queues.rs`, which reads the switch too).
+fn tracks_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_ASYNC_COMPUTE"))
+}
+
+/// The free track slots, a bit each (in place of the title's 16-bit mask).
+static TRACKS_FREE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new((1 << Tracks::ALL) - 1);
+
+/// A context's track slot (`ctx+0x12190`).
+const TRACK_AT: usize = 0x12190;
+
+/// Takes the lowest free slot out of `free`, if there is one.
+fn take_slot(free: &std::sync::atomic::AtomicU32) -> Option<u32> {
+    let was = free.fetch_update(Ordering::AcqRel, Ordering::Acquire, |mask| (mask != 0).then(|| mask & (mask - 1))).ok()?;
+    Some(was.trailing_zeros())
+}
+
+/// Puts `slot` back into `free`, unless it is none ([`take_slot`] gave it).
+fn give_slot(free: &std::sync::atomic::AtomicU32, slot: u32) {
+    if (slot as usize) < Tracks::ALL {
+        free.fetch_or(1 << slot, Ordering::AcqRel);
+    }
+}
+
+/// The free numbers of async compute's contexts, a bit each from
+/// [`AsyncContexts::FIRST`].
+static CONTEXTS_FREE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new((1 << AsyncContexts::ALL) - 1);
+
+/// Where the title's call at `site` goes.
+fn called(base: usize, site: &larp_game::mips::CallSite) -> usize {
+    let rel = i32::from_le_bytes([site.bytes[1], site.bytes[2], site.bytes[3], site.bytes[4]]);
+    (base + site.rva + 5).wrapping_add_signed(rel as isize)
+}
+
+/// In place of the call that tells an async compute context its number: the
+/// call, with a number of ours (the title's mask gives none past its six).
+extern "system" fn context_begin(part: usize, _: u8) -> usize {
+    let Some(live) = LIVE.get() else { return 0 };
+    let Some(slot) = take_slot(&CONTEXTS_FREE) else {
+        tracing::error!("recording threads: no number left for an async compute context of the title's");
+        return 0;
+    };
+    // SAFETY: the function the title's call names, with its own arguments.
+    let begin: extern "system" fn(usize, u8) -> usize = unsafe { std::mem::transmute(called(live.base, &live.table.tracks.contexts.begin)) };
+    begin(part, (AsyncContexts::FIRST as u32 + slot) as u8)
+}
+
+/// In place of the call that ends that part of a context: the number goes
+/// back, then the call.
+extern "system" fn context_end(part: usize) -> usize {
+    let Some(live) = LIVE.get() else { return 0 };
+    // SAFETY: the part's first byte is the number; and as above.
+    unsafe {
+        let slot = u32::from(*(part as *const u8)).wrapping_sub(AsyncContexts::FIRST as u32);
+        if (slot as usize) < AsyncContexts::ALL {
+            give_slot(&CONTEXTS_FREE, slot);
+        }
+        let end: extern "system" fn(usize) -> usize = std::mem::transmute(called(live.base, &live.table.tracks.contexts.end));
+        end(part)
+    }
+}
+
+/// In place of the title's function that gives a context its track slot.
+extern "system" fn track_take(context: usize) {
+    let slot = take_slot(&TRACKS_FREE).unwrap_or_else(|| {
+        tracing::error!("recording threads: no track slot left for a context of the title's");
+        u32::MAX
+    });
+    // SAFETY: a context of the title's, as it calls its own function with.
+    unsafe { ((context + TRACK_AT) as *mut u32).write(slot) };
+}
+
+/// In place of the title's function that gives it back.
+extern "system" fn track_give(context: usize) {
+    // SAFETY: as in `track_take`; the value the title leaves there.
+    unsafe {
+        let at = (context + TRACK_AT) as *mut u32;
+        give_slot(&TRACKS_FREE, at.read());
+        at.write(0x8080_8080);
+    }
+}
+
+unsafe extern "C" {
+    fn larp_track_seen_load_ebx();
+    fn larp_track_seen_load_r13();
+    fn larp_track_seen_store_esi();
+    fn larp_track_seen_store_ebp();
+    fn larp_track_seen_store_r10();
+    fn larp_track_seen_store_r8();
+}
+
+// One routine for each of `Tracks::seen`: the instruction itself for a slot
+// of the build's, else the same on the added slot's `u32`, which lies behind
+// the record's states and clear value. Each stands before an instruction
+// that sets the flags or reads none, so they need not be kept.
+std::arch::global_asm!(
+    "
+    .macro larp_track_load name, record, slot, slotd, to, tod
+    .globl \\name
+\\name:
+    cmp \\slotd, {built}
+    jae 2f
+    mov \\tod, [\\record + \\slot * 4 + 0x50]
+    ret
+2:
+    movzx \\tod, word ptr [\\record + 0x80]
+    imul \\tod, \\tod, {states}
+    add \\to, \\record
+    mov \\tod, [\\to + \\slot * 4 + {added}]
+    ret
+    .endm
+    .macro larp_track_store name, record, slot, slotd, from
+    .globl \\name
+\\name:
+    cmp \\slotd, {built}
+    jae 2f
+    mov [\\record + \\slot * 4 + 0x50], \\from
+    ret
+2:
+    push r11
+    movzx r11d, word ptr [\\record + 0x80]
+    imul r11d, r11d, {states}
+    add r11, \\record
+    mov [r11 + \\slot * 4 + {added}], \\from
+    pop r11
+    ret
+    .endm
+    larp_track_load larp_track_seen_load_ebx, r13, rbp, ebp, rbx, ebx
+    larp_track_load larp_track_seen_load_r13, r14, r15, r15d, r13, r13d
+    larp_track_store larp_track_seen_store_esi, r13, rbp, ebp, esi
+    larp_track_store larp_track_seen_store_ebp, r14, r15, r15d, ebp
+    larp_track_store larp_track_seen_store_r10, r10, rax, eax, edx
+    larp_track_store larp_track_seen_store_r8, r8, rax, eax, edx
+    .purgem larp_track_load
+    .purgem larp_track_store
+    ",
+    built = const Tracks::BUILT,
+    states = const Tracks::ALL * 8,
+    added = const 0x84 + 0x10 - Tracks::BUILT * 4,
+);
+
+/// Aims the code that counts on the build's track slots at
+/// [`Tracks::ALL`] (the arrays are moved already).
+fn place_tracks(t: &Tracks, base: usize) -> Result<(), String> {
+    // SAFETY (every call below): as in `place`.
+    let patch = |rva: usize, old: &[u8], new: &[u8]| unsafe {
+        larp_loader::patch(base + rva, old, new).map_err(|e| format!("the track slots at title+{rva:#x} not patched: {e}"))
+    };
+    for site in &t.lengths {
+        patch(site.rva, site.old, &[site.old[0], site.old[1], 6])?;
+    }
+    let mut scale = t.scale.old.to_vec();
+    scale[2] |= 0x40; // the index's scale, from 4 to 8
+    patch(t.scale.rva, t.scale.old, &scale)?;
+    for site in &t.sizes {
+        // The added slots' `u32`s, and the clear value before them, which
+        // only a target's size has.
+        let mut new = site.old.to_vec();
+        new[4] += Tracks::TAIL as u8;
+        patch(site.rva, site.old, &new)?;
+    }
+    let routines: [unsafe extern "C" fn(); 6] = [
+        larp_track_seen_load_ebx,
+        larp_track_seen_load_r13,
+        larp_track_seen_store_esi,
+        larp_track_seen_store_ebp,
+        larp_track_seen_store_r10,
+        larp_track_seen_store_r8,
+    ];
+    for (site, routine) in t.seen.iter().zip(routines) {
+        let mut stub = vec![0xFF, 0x25, 0, 0, 0, 0];
+        stub.extend((routine as usize as u64).to_le_bytes());
+        unsafe { larp_loader::call_stub(base + site.rva, site.old, &stub) }
+            .map_err(|e| format!("a record's track slot at title+{:#x} not patched: {e}", site.rva))?;
+    }
+    let c = &t.contexts;
+    let mut elements = c.elements.old.to_vec();
+    elements[1..].copy_from_slice(&((AsyncContexts::ALL * c.element) as u32).to_le_bytes());
+    patch(c.elements.rva, c.elements.old, &elements)?;
+    for (site, hook) in [
+        (&t.take, track_take as *const () as usize),
+        (&t.give, track_give as *const () as usize),
+        (&c.begin, context_begin as *const () as usize),
+        (&c.end, context_end as *const () as usize),
+    ] {
+        unsafe { larp_loader::call_site(base + site.rva, &site.bytes, hook) }
+            .map_err(|e| format!("a track slot's call at title+{:#x} not replaced: {e}", site.rva))?;
+    }
+    Ok(())
 }
 
 /// Steps 3 to 5, the count last: with any of them missing the title keeps
@@ -890,7 +1123,11 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    if tracks_wide() {
+        place_tracks(&s.tracks, base)?;
+    } else {
+        patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
+    }
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
 }
@@ -946,5 +1183,27 @@ mod tests {
         }
         assert!(shards.len() >= 32, "expected wide shard spread, got {}", shards.len());
         assert!(slots.len() >= 56, "expected wide TLS spread, got {}", slots.len());
+    }
+
+    #[test]
+    fn slots_are_taken_lowest_first_until_none_is_left_and_given_back() {
+        let free = std::sync::atomic::AtomicU32::new((1 << AsyncContexts::ALL) - 1);
+        for slot in 0..AsyncContexts::ALL as u32 {
+            assert_eq!(take_slot(&free), Some(slot));
+        }
+        assert_eq!(take_slot(&free), None);
+        give_slot(&free, 6);
+        give_slot(&free, u32::MAX);
+        assert_eq!(take_slot(&free), Some(6));
+        assert_eq!(take_slot(&free), None);
+    }
+
+    #[test]
+    fn eight_recording_threads_have_a_slot_for_every_context() {
+        // Two contexts for each thread, and the render thread's two.
+        assert!(Tracks::ALL >= 8 * 2 + 2);
+        assert!(AsyncContexts::ALL > 8);
+        // Code with the count in it takes a record's length as subresources * 3 << 6.
+        assert_eq!(Tracks::ALL * 8, 3 << 6);
     }
 }
