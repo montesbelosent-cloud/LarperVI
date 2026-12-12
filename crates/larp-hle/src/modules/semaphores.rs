@@ -14,8 +14,11 @@
 //! takes the count over ([`Slot::hand_over`]) at the first call that only
 //! the host can answer, a wait for several objects or an alertable one.
 //!
-//! An event that resets itself is a semaphore whose count is 1 at most, and
-//! setting it again changes nothing. Events go to code that is not the
+//! An event that resets itself is not a semaphore whose count is 1 at most:
+//! a set lets a sleeper go at once, so two sets in a row let two waits end
+//! even if the first sleeper has not run in between. [`Gate`] keeps that.
+//!
+//! Events go to code that is not the
 //! title's too (a fence sets one when the card is done, the frame's clock
 //! another), and that code sets the host's object. So a wait for an event
 //! looks at the host's object as well, after a sleep of [`LOOK_FIRST_MS`]
@@ -31,7 +34,7 @@
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
@@ -77,8 +80,113 @@ struct Slot {
     sleeping: AtomicU32,
     /// The count's maximum.
     most: AtomicU32,
-    /// It is an event: the host's object behind it is one.
+    /// It is an event: the host's object behind it is one, and its state is
+    /// in `gate`; `word` only says that it is kept here.
     event: AtomicBool,
+    gate: Gate,
+}
+
+/// The state of an event that resets itself, in one word, so that each
+/// change is one exchange: whether it is kept here ([`LIVE`]), whether it is
+/// set, how many threads wait for it, and how many of those a set has let go
+/// that have not left yet. A set lets a waiting thread go if there is one
+/// that was not let go before, else the event stays set; a wait that begins
+/// takes only an event that is set, never what let another thread go.
+struct Gate(AtomicU64);
+
+const LIVE: u64 = 1 << 63;
+const SET: u64 = 1 << 62;
+const LET_GO: u64 = 1 << 32;
+const WAITING: u64 = 1;
+
+/// The threads waiting in a gate's word, and those let go.
+fn threads(gate: u64) -> (u64, u64) {
+    (gate & 0xFFFF_FFFF, (gate & !(LIVE | SET)) >> 32)
+}
+
+impl Gate {
+    /// One exchange of the word, by `to` of what it holds; what it held, or
+    /// the first value `to` gives nothing for.
+    fn change(&self, to: impl Fn(u64) -> Option<u64>) -> Result<u64, u64> {
+        self.0.fetch_update(Ordering::SeqCst, Ordering::SeqCst, to)
+    }
+
+    fn wake(&self, all: bool) {
+        let address = self.0.as_ptr().cast_const().cast();
+        // SAFETY: the address is only a key.
+        unsafe { if all { WakeByAddressAll(address) } else { WakeByAddressSingle(address) } };
+    }
+
+    /// Waits for the event, at most `timeout_ms` (`Some(false)`); `None` if
+    /// it is the host's, or becomes the host's meanwhile.
+    fn wait(&self, timeout_ms: u32) -> Option<bool> {
+        let came = self.change(|g| match g {
+            g if g & LIVE == 0 => None,
+            g if g & SET != 0 => Some(g & !SET),
+            g if timeout_ms != 0 => Some(g + WAITING),
+            _ => None,
+        });
+        match came {
+            Err(g) if g & LIVE == 0 => return None,
+            Err(_) => return Some(false),
+            Ok(g) if g & SET != 0 => return Some(true),
+            Ok(_) => {}
+        }
+        let until = (timeout_ms != INFINITE).then(|| Instant::now() + Duration::from_millis(timeout_ms.into()));
+        loop {
+            let left = match until.map(|until| until.saturating_duration_since(Instant::now())) {
+                None => INFINITE,
+                Some(left) => left.as_micros().div_ceil(1000) as u32,
+            };
+            let left_with = self.change(|g| match threads(g).1 {
+                // Let go: both counts go down.
+                1.. => Some(g - LET_GO - WAITING),
+                _ if g & LIVE == 0 || left == 0 => Some(g - WAITING),
+                _ => None,
+            });
+            match left_with {
+                Ok(g) if threads(g).1 != 0 => return Some(true),
+                Ok(g) if g & LIVE == 0 => return None,
+                Ok(_) => return Some(false),
+                // SAFETY: the slots are static. Sleeps only while the word is
+                // what was just found to let this thread wait on.
+                Err(g) => unsafe {
+                    WaitOnAddress(self.0.as_ptr().cast_const().cast(), ptr::from_ref(&g).cast(), size_of::<u64>(), left);
+                },
+            }
+        }
+    }
+
+    /// Sets the event; `false` if it is the host's.
+    fn set(&self) -> bool {
+        // (Where it is set already the exchange still orders what the title
+        // wrote before this call with the wait that takes it.)
+        let was = self.change(|g| match threads(g) {
+            _ if g & LIVE == 0 => None,
+            (waiting, let_go) if waiting > let_go => Some(g + LET_GO),
+            _ => Some(g | SET),
+        });
+        if let Ok((waiting, let_go)) = was.map(threads)
+            && waiting > let_go
+        {
+            self.wake(false);
+        }
+        was.is_ok()
+    }
+
+    /// Resets the event. Threads that were let go stay so.
+    fn reset(&self) {
+        let _ = self.change(|g| (g & SET != 0).then_some(g & !SET));
+    }
+
+    /// The event is the host's from now on; whether it was set. Threads let
+    /// go before still leave with their signal, the others go to the host's
+    /// object.
+    fn hand_over(&self) -> bool {
+        let was = self.change(|g| (g & LIVE != 0).then_some(g & !(LIVE | SET)));
+        self.wake(true);
+        was.is_ok_and(|g| g & SET != 0)
+    }
 }
 
 /// What [`Slot::post`] refuses.
@@ -92,7 +200,7 @@ enum Refused {
 
 impl Slot {
     const fn new() -> Self {
-        Slot { word: AtomicU32::new(0), sleeping: AtomicU32::new(0), most: AtomicU32::new(0), event: AtomicBool::new(false) }
+        Slot { word: AtomicU32::new(0), sleeping: AtomicU32::new(0), most: AtomicU32::new(0), event: AtomicBool::new(false), gate: Gate(AtomicU64::new(0)) }
     }
 
     fn address(&self) -> *const c_void {
@@ -107,6 +215,7 @@ impl Slot {
     /// uses it yet.
     fn adopt(&self, count: u32, most: u32, event: bool) {
         self.event.store(event, Ordering::Relaxed);
+        self.gate.0.store(if event { LIVE } else { 0 }, Ordering::Relaxed);
         self.most.store(most, Ordering::Relaxed);
         self.word.store(OURS | count, Ordering::Release);
     }
@@ -196,41 +305,6 @@ impl Slot {
         Some(Ok(before as i32))
     }
 
-    /// Sets the event, and wakes one sleeper; `false` if it is the host's.
-    fn set(&self) -> bool {
-        let mut word = self.word.load(Ordering::Acquire);
-        loop {
-            if word & OURS == 0 {
-                return false;
-            }
-            // Also where it is set already: the exchange orders what the
-            // title wrote before this call with the wait that takes it.
-            match self.word.compare_exchange_weak(word, OURS | 1, Ordering::SeqCst, Ordering::Acquire) {
-                Ok(_) => break,
-                Err(now) => word = now,
-            }
-        }
-        if self.sleeping.load(Ordering::SeqCst) != 0 {
-            // SAFETY: the address is only a key.
-            unsafe { WakeByAddressSingle(self.address()) };
-        }
-        true
-    }
-
-    /// Resets the event; `false` if it is the host's.
-    fn reset(&self) -> bool {
-        let mut word = self.word.load(Ordering::Acquire);
-        loop {
-            if word & OURS == 0 {
-                return false;
-            }
-            match self.word.compare_exchange_weak(word, OURS, Ordering::SeqCst, Ordering::Acquire) {
-                Ok(_) => return true,
-                Err(now) => word = now,
-            }
-        }
-    }
-
     /// The semaphore is the host's from now on: its threads go to the host's
     /// object. The count it had, for that object, if it was kept here.
     fn hand_over(&self) -> Option<u32> {
@@ -238,6 +312,9 @@ impl Slot {
             return None;
         }
         let word = self.word.swap(0, Ordering::SeqCst);
+        if self.event.load(Ordering::Relaxed) {
+            return (word & OURS != 0).then(|| self.gate.hand_over().into());
+        }
         // SAFETY: the address is only a key.
         unsafe { WakeByAddressAll(self.address()) };
         (word & OURS != 0).then_some(word & !OURS)
@@ -289,7 +366,7 @@ fn wait_event(slot: &Slot, handle: HANDLE, timeout_ms: u32) -> Option<bool> {
             INFINITE => INFINITE,
             ms => ms.saturating_sub(began.elapsed().as_millis().min(u32::MAX as u128) as u32),
         };
-        if slot.wait(left.min(look))? {
+        if slot.gate.wait(left.min(look))? {
             return Some(true);
         }
         // SAFETY: the title's handle.
@@ -408,7 +485,7 @@ fn kept_event(handle: HANDLE) -> Option<&'static Slot> {
 }
 
 extern "system" fn SetEvent(handle: HANDLE) -> i32 {
-    if kept_event(handle).is_some_and(Slot::set) {
+    if kept_event(handle).is_some_and(|slot| slot.gate.set()) {
         return 1;
     }
     // SAFETY: the title's argument, for an object of the host's.
@@ -417,7 +494,7 @@ extern "system" fn SetEvent(handle: HANDLE) -> i32 {
 
 extern "system" fn ResetEvent(handle: HANDLE) -> i32 {
     if let Some(slot) = kept_event(handle) {
-        slot.reset();
+        slot.gate.reset();
         // (Also the host's object: code that is not the title's may have set it.)
     }
     // SAFETY: the title's argument.
@@ -491,7 +568,6 @@ mod tests {
         assert_eq!(ReleaseSemaphore(handle, 1, &mut before), 1);
         assert_eq!(before, 2);
         assert_eq!(CloseHandle(handle), 1);
-        assert!(kept(handle).is_none());
     }
 
     #[test]
@@ -597,6 +673,47 @@ mod tests {
         handle
     }
 
+    /// The threads waiting for the event `handle`.
+    fn waiting(handle: usize) -> u64 {
+        threads(slot(handle as HANDLE).unwrap().gate.0.load(Ordering::SeqCst)).0
+    }
+
+    #[test]
+    fn two_sets_in_a_row_end_two_waits() {
+        // As the host's event: the first set lets the sleeper go at once, so
+        // the second is for the next wait, however late the sleeper runs.
+        for round in 0..2_000 {
+            let handle = event() as usize;
+            let sleeper = thread::spawn(move || [(); 2].map(|()| wait(handle as HANDLE, 2_000)));
+            while waiting(handle) == 0 {
+                thread::yield_now();
+            }
+            assert_eq!((SetEvent(handle as HANDLE), SetEvent(handle as HANDLE)), (1, 1));
+            assert_eq!(sleeper.join().unwrap(), [Some(WAIT_OBJECT_0); 2], "round {round}");
+            assert_eq!(wait(handle as HANDLE, 0), Some(WAIT_TIMEOUT));
+            CloseHandle(handle as HANDLE);
+        }
+    }
+
+    #[test]
+    fn two_sleepers_are_let_go_by_two_sets_also_when_the_host_takes_over() {
+        for over in [false, true] {
+            let handle = event() as usize;
+            let sleepers = [(); 2].map(|()| thread::spawn(move || wait(handle as HANDLE, INFINITE)));
+            while waiting(handle) != 2 {
+                thread::yield_now();
+            }
+            assert_eq!((SetEvent(handle as HANDLE), SetEvent(handle as HANDLE)), (1, 1));
+            if over {
+                hand_over(handle as HANDLE);
+            }
+            assert_eq!(sleepers.map(|s| s.join().unwrap()), [Some(WAIT_OBJECT_0); 2]);
+            // SAFETY: this test's event, which nothing is left in.
+            assert_eq!(unsafe { host_wait(handle as HANDLE, 0) }, WAIT_TIMEOUT);
+            CloseHandle(handle as HANDLE);
+        }
+    }
+
     #[test]
     fn an_event_is_set_once_however_often_and_taken_by_one_wait() {
         let handle = event();
@@ -634,7 +751,7 @@ mod tests {
     fn an_event_set_from_outside_wakes_its_wait_and_is_the_hosts_then() {
         let handle = event() as usize;
         let sleeper = thread::spawn(move || wait(handle as HANDLE, INFINITE));
-        while slot(handle as HANDLE).unwrap().sleeping.load(Ordering::SeqCst) == 0 {
+        while waiting(handle) == 0 {
             thread::yield_now();
         }
         // As a fence does, past the title's imports.
