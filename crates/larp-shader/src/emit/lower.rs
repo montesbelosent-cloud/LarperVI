@@ -179,6 +179,14 @@ thread_local! {
 /// The table constant views an attempt of [`lower`] reads through root SRVs of their own
 /// ([`super::DirectConstant`]), by place (root parameter, entry); and the first one it found
 /// read otherwise ([`Lower::clash`]), which the next attempt reads through the lists.
+/// How a table's constant view is read after [`Lower::table_constants`].
+enum TableConstants {
+    /// Raw byte-address buffer handle `h` starting at byte offset `at`.
+    Raw(V, V),
+    /// Direct root CBV handle `h` (`b<slot> space1`), read via `cbufferLoadLegacy.i32`.
+    DirectCbv(V),
+}
+
 struct Direct {
     places: HashMap<(u8, u32), super::DirectConstant>,
     clash: std::cell::Cell<Option<(u8, u32)>>,
@@ -6943,10 +6951,15 @@ impl<'a> Lower<'a> {
         }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
-        let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
+        let root_cbvs: Vec<u8> = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs: Vec<u8> = self.s.root_srvs.iter().map(|r| r.0).collect();
-        let mut direct_constants: Vec<super::DirectConstant> =
-            self.direct.places.values().filter(|d| root_srvs.contains(&d.root_slot)).copied().collect();
+        let mut direct_constants: Vec<super::DirectConstant> = self
+            .direct
+            .places
+            .values()
+            .filter(|d| root_srvs.contains(&d.root_slot) || root_cbvs.contains(&d.root_slot))
+            .copied()
+            .collect();
         direct_constants.sort_by_key(|d| d.root_slot);
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
@@ -12273,10 +12286,37 @@ impl<'a> Lower<'a> {
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
         let end = constant.map(|base| base.saturating_add(4 * count));
-        if let Some((h, at)) = self.table_constants(src, end)? {
+        if let Some(tc) = self.table_constants(src, end)? {
             self.note_constants(src, end);
-            match constant {
-                Some(base) => {
+            match (tc, constant) {
+                (TableConstants::DirectCbv(h), Some(base)) => {
+                    let mut rows: HashMap<u32, V> = HashMap::new();
+                    for k in 0..count {
+                        let byte = base + 4 * k;
+                        let row = match rows.get(&(byte >> 4)) {
+                            Some(&r) => r,
+                            None => {
+                                let ri = self.s.m.i32(byte >> 4);
+                                let r = self.s.op(
+                                    c,
+                                    "cbufferLoadLegacy.i32",
+                                    Attr::ReadOnly,
+                                    self.s.t.cbuf_ret,
+                                    59,
+                                    &[h, ri],
+                                );
+                                rows.insert(byte >> 4, r);
+                                r
+                            }
+                        };
+                        let x = self.s.m.extract(c, row, (byte >> 2) & 3);
+                        self.write(inst, Reg::S(code + k as u8), x, None);
+                    }
+                }
+                (TableConstants::DirectCbv(_), None) => {
+                    unreachable!("direct CBV requires a constant offset checked in table_constants");
+                }
+                (TableConstants::Raw(h, at), Some(base)) => {
                     let mut rows: HashMap<u32, V> = HashMap::new();
                     for k in 0..count {
                         let byte = base + 4 * k;
@@ -12292,7 +12332,7 @@ impl<'a> Lower<'a> {
                         self.write(inst, Reg::S(code + k as u8), x, None);
                     }
                 }
-                None => {
+                (TableConstants::Raw(h, at), None) => {
                     for (k, x) in self
                         .constants_dwords(h, at, addr, count)
                         .into_iter()
@@ -13379,7 +13419,7 @@ impl<'a> Lower<'a> {
     /// of that: `end`, the end of the bytes this read takes at fixed offsets
     /// (none at an offset the code computes), is within those the host
     /// keeps readable there, or the view is read otherwise ([`Self::clash`]).
-    fn table_constants(&mut self, src: &Source, end: Option<u32>) -> Result<Option<(V, V)>, Why> {
+    fn table_constants(&mut self, src: &Source, end: Option<u32>) -> Result<Option<TableConstants>, Why> {
         if !self.through_tables(src, false) {
             return Ok(None);
         }
@@ -13392,12 +13432,16 @@ impl<'a> Lower<'a> {
                     if !end.is_some_and(|end| end <= d.end) {
                         return Err(self.clash(place));
                     }
+                    if super::direct_cbv() {
+                        let h = self.s.root_cbv_handle(d.root_slot);
+                        return Ok(Some(TableConstants::DirectCbv(h)));
+                    }
                     let h = self.s.root_srv_handle(d.root_slot);
-                    return Ok(Some((h, self.s.m.i32(0))));
+                    return Ok(Some(TableConstants::Raw(h, self.s.m.i32(0))));
                 }
                 let key = (self.cur, *load, *first);
                 if let Some(&found) = self.constants.get(&key) {
-                    return Ok(Some(found));
+                    return Ok(Some(TableConstants::Raw(found.0, found.1)));
                 }
                 let entry = self.heap_index(*load, *first, false)?;
                 // A waterfall loop's load at the first lane's offset reads
@@ -13427,7 +13471,7 @@ impl<'a> Lower<'a> {
         if let Source::Loaded { load, first } = src {
             self.constants.insert((c, *load, *first), (h, at));
         }
-        Ok(Some((h, at)))
+        Ok(Some(TableConstants::Raw(h, at)))
     }
 
     /// The root SRV of its own the table's constant view at dword `first`
@@ -18704,7 +18748,7 @@ impl<'a> Lower<'a> {
                 self.note_constants(src, None);
             }
             match placed {
-                Some((h, at)) => {
+                Some(TableConstants::Raw(h, at)) => {
                     for (k, x) in self
                         .constants_dwords(h, at, byte, count)
                         .into_iter()
@@ -18712,6 +18756,9 @@ impl<'a> Lower<'a> {
                     {
                         self.write(inst, Reg::V(reg + k as u8), x, guard);
                     }
+                }
+                Some(TableConstants::DirectCbv(_)) => {
+                    unreachable!("direct CBV clashes when end is None");
                 }
                 None => {
                     let h = self.handle(site, src, false, (13, 0x1_0000))?;

@@ -360,6 +360,16 @@ pub fn fast_math() -> bool {
     *ON.get_or_init(|| parse_bool_switch(std::env::var("LARP_FAST_MATH").ok().as_deref(), false))
 }
 
+/// Opt-in direct constant buffers as D3D12 Root CBVs (`b<slot> space1`,
+/// `cbufferLoadLegacy.i32`) instead of Root SRVs (`t<slot> space1`,
+/// `rawBufferLoad.i32`). On NVIDIA (including `vkd3d-proton` push descriptors),
+/// Root CBVs map to Vulkan `Uniform` buffers backed by hardware constant cache
+/// (`c[bank][offset]`), avoiding `PhysicalStorageBuffer` BDA loads into VGPRs.
+pub fn direct_cbv() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_bool_switch(std::env::var("LARP_DIRECT_CBV").ok().as_deref(), false))
+}
+
 /// Opt-in dynamic-count mesh shader Wave32 folding (`LARP_MESH_WAVE32_DYN=1`):
 /// extends `fold_mesh_wave32` to dynamic `setMeshOutputCounts` mesh shaders
 /// (both group-uniform and M1 thread-0 broadcast via 2-dword LDS + barrier),

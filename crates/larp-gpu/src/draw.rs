@@ -2206,6 +2206,18 @@ fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, c
     true
 }
 
+/// Binds host address `gpu` (256-byte aligned) as the root CBV at `param`, or
+/// with none the buffer of zeros (`crate::shadow::zeros`).
+fn root_cbv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
+    let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
+        return false;
+    };
+    // SAFETY: an open list; the address is 256-byte aligned in a buffer the
+    // list holds, or in the buffer of zeros, which lives as long as the process.
+    unsafe { sent.set(list, compute, param, Arg::Cbv, gpu) };
+    true
+}
+
 /// A kind of root argument a bind sends a host list ([`Sent`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -3962,16 +3974,22 @@ impl State {
                         }
                         continue;
                     }
-                    if srv && larp_shader::emit::is_direct_constant_slot(slot) {
+                    if larp_shader::emit::is_direct_constant_slot(slot) {
                         // Ours: the constants of a table's constant view the shader reads at
                         // fixed offsets (`larp_shader::emit::DirectConstant`); none, the buffer
                         // of zeros, for the null view or no view.
+                        let cbv = !srv;
                         let gpu = plan
                             .direct
                             .iter()
                             .find(|d| d.root_slot == slot)
-                            .and_then(|&d| self.direct_constants(list, compute, d));
-                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                            .and_then(|&d| self.direct_constants(list, compute, d, cbv));
+                        let ok = if cbv {
+                            root_cbv_at(&mut self.sent, list, gpu, param, compute)
+                        } else {
+                            root_srv_at(&mut self.sent, list, gpu, param, compute)
+                        };
+                        if !ok {
                             return false;
                         }
                         continue;
@@ -4175,7 +4193,13 @@ impl State {
     /// readable, found once per host list refresh epoch ([`DirectMemo`]); none (the buffer of
     /// zeros) for no view, the null view, a view of no buffer, or no memory for
     /// the bytes (said once).
-    fn direct_constants(&mut self, list: &HostList, compute: bool, d: larp_shader::emit::DirectConstant) -> Option<u64> {
+    fn direct_constants(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        d: larp_shader::emit::DirectConstant,
+        cbv: bool,
+    ) -> Option<u64> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(d.table_param)) else {
@@ -4213,7 +4237,7 @@ impl State {
         // A point-in-list snapshot (card copy or piece system copy) is of the bytes where
         // the list stands: the list's shaders or copies may write them before another bind.
         let keep = !matches!(at, Some(Constants::Copied(..)));
-        let gpu = at.and_then(|at| self.direct_place(list, d, at, address, size));
+        let gpu = at.and_then(|at| self.direct_place(list, d, at, address, size, cbv));
         if gpu.is_none() {
             once!("table constant view: no memory for its root SRV's bytes, it reads zeros");
         }
@@ -4231,6 +4255,7 @@ impl State {
         at: Constants,
         address: u64,
         size: u32,
+        cbv: bool,
     ) -> Option<u64> {
         let (buffer, offset, filled) = match at {
             Constants::InHeap(units) => {
@@ -4252,20 +4277,21 @@ impl State {
             Constants::Copied(buffer, offset) => (buffer, offset, None),
         };
         let end = u64::from(d.end);
+        // `cbufferLoadLegacy` reads full 16-byte rows, and D3D12 Root CBVs require 256-byte alignment.
+        let need = if cbv { end.next_multiple_of(16) } else { end };
         // SAFETY: a live buffer.
         let (width, gpu) = unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) };
-        if end <= constants_in_place(width, offset, filled) {
+        if need <= constants_in_place(width, offset, filled) && (!cbv || (gpu + offset).is_multiple_of(256)) {
             return Some(gpu + offset);
         }
-        // Read past those: its bytes, then zeros, in the list's scratch memory, filled from
-        // title memory as `table_constants` fills at the last (bytes on the card come here
-        // only past their buffer's end).
-        // shortcut: the bytes between the view's size and its 256-byte rounding read zeros
-        // here, the buffer's bytes in a list; fill them too if a title is found to read there.
+        // Read past those (or off 256 bytes for a root CBV): its bytes, then zeros, in the
+        // list's 256-byte-aligned scratch memory, filled from title memory as `table_constants`
+        // fills at the last (bytes on the card come here only past their buffer's end).
         once!("table constant view: its root SRV is read past what a list read in place, it is copied");
-        let (gpu, to) = list.scratch(end)?;
-        // SAFETY: `end` bytes of the list's scratch memory, which it holds until its reset.
-        unsafe { std::ptr::write_bytes(to, 0, end as usize) };
+        let alloc = if cbv { need.next_multiple_of(256) } else { end };
+        let (gpu, to) = list.scratch(alloc)?;
+        // SAFETY: `alloc` bytes of the list's scratch memory, which it holds until its reset.
+        unsafe { std::ptr::write_bytes(to, 0, alloc as usize) };
         list.defer_fill(to, address as *const u8, u64::from(size).min(end) as usize, crate::host::StepFrom::FillTable);
         Some(gpu)
     }

@@ -788,6 +788,10 @@ impl HostPipeline {
                     let (param, _) = unified_user_data_param(unified_kind, visibility)?;
                     stage.user_data = Some((param, dwords));
                 }
+                for &slot in &t.root_cbvs {
+                    let param = unified_cbv_param(unified_kind, visibility, slot)?;
+                    stage.root_cbvs.push((slot, param));
+                }
                 for &slot in &t.root_srvs {
                     let param = unified_srv_param(unified_kind, visibility, slot)?;
                     stage.root_srvs.push((slot, param));
@@ -1468,11 +1472,8 @@ fn unified_user_data_param(kind: UnifiedKind, visibility: D3D12_SHADER_VISIBILIT
     }
 }
 
-fn unified_srv_param(kind: UnifiedKind, visibility: D3D12_SHADER_VISIBILITY, slot: u8) -> Option<u32> {
-    use larp_shader::emit::{SLOT_DIRECT_BASE, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, sites::SLOT_RTAS};
-    const RTAS0: u8 = SLOT_RTAS;
-    const RTAS1: u8 = SLOT_RTAS + 1;
-    const RTAS2: u8 = SLOT_RTAS + 2;
+fn unified_direct_param(kind: UnifiedKind, visibility: D3D12_SHADER_VISIBILITY, slot: u8) -> Option<u32> {
+    use larp_shader::emit::SLOT_DIRECT_BASE;
     const D0: u8 = SLOT_DIRECT_BASE;
     const D1: u8 = SLOT_DIRECT_BASE + 1;
     const D2: u8 = SLOT_DIRECT_BASE + 2;
@@ -1482,14 +1483,62 @@ fn unified_srv_param(kind: UnifiedKind, visibility: D3D12_SHADER_VISIBILITY, slo
     const D6: u8 = SLOT_DIRECT_BASE + 6;
     match (kind, visibility) {
         (UnifiedKind::Mesh, D3D12_SHADER_VISIBILITY_MESH) => match slot {
+            D0 => Some(8),
+            D1 => Some(9),
+            D2 => Some(10),
+            _ => None,
+        },
+        (UnifiedKind::Vertex, D3D12_SHADER_VISIBILITY_VERTEX) => match slot {
+            D0 => Some(9),
+            D1 => Some(10),
+            _ => None,
+        },
+        (UnifiedKind::Mesh | UnifiedKind::Vertex, D3D12_SHADER_VISIBILITY_PIXEL) => match slot {
+            D0 => Some(11),
+            D1 => Some(12),
+            D2 => Some(13),
+            D3 => Some(14),
+            _ => None,
+        },
+        (UnifiedKind::Compute, D3D12_SHADER_VISIBILITY_ALL) => match slot {
+            D0 => Some(14),
+            D1 => Some(15),
+            D2 => Some(16),
+            D3 => Some(17),
+            D4 => Some(18),
+            D5 => Some(19),
+            D6 => Some(20),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn unified_cbv_param(kind: UnifiedKind, visibility: D3D12_SHADER_VISIBILITY, slot: u8) -> Option<u32> {
+    if larp_shader::emit::direct_cbv() {
+        unified_direct_param(kind, visibility, slot)
+    } else {
+        None
+    }
+}
+
+fn unified_srv_param(kind: UnifiedKind, visibility: D3D12_SHADER_VISIBILITY, slot: u8) -> Option<u32> {
+    use larp_shader::emit::{SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, sites::SLOT_RTAS};
+    if !larp_shader::emit::direct_cbv()
+        && let Some(p) = unified_direct_param(kind, visibility, slot)
+    {
+        return Some(p);
+    }
+    const RTAS0: u8 = SLOT_RTAS;
+    const RTAS1: u8 = SLOT_RTAS + 1;
+    const RTAS2: u8 = SLOT_RTAS + 2;
+    match (kind, visibility) {
+        (UnifiedKind::Mesh, D3D12_SHADER_VISIBILITY_MESH) => match slot {
             SLOT_TABLES => Some(2),
             SLOT_SHIFTS => Some(4),
             SLOT_STRIDES => Some(5),
             2 => Some(6),
             3 => Some(7),
-            D0 => Some(8),
-            D1 => Some(9),
-            D2 => Some(10),
             _ => None,
         },
         (UnifiedKind::Vertex, D3D12_SHADER_VISIBILITY_VERTEX) => match slot {
@@ -1499,18 +1548,12 @@ fn unified_srv_param(kind: UnifiedKind, visibility: D3D12_SHADER_VISIBILITY, slo
             2 => Some(6),
             3 => Some(7),
             0 => Some(8),
-            D0 => Some(9),
-            D1 => Some(10),
             _ => None,
         },
         (UnifiedKind::Mesh | UnifiedKind::Vertex, D3D12_SHADER_VISIBILITY_PIXEL) => match slot {
             SLOT_TABLES => Some(3),
             SLOT_SHIFTS => Some(4),
             SLOT_STRIDES => Some(5),
-            D0 => Some(11),
-            D1 => Some(12),
-            D2 => Some(13),
-            D3 => Some(14),
             _ => None,
         },
         (UnifiedKind::Compute, D3D12_SHADER_VISIBILITY_ALL) => match slot {
@@ -1522,13 +1565,6 @@ fn unified_srv_param(kind: UnifiedKind, visibility: D3D12_SHADER_VISIBILITY, slo
             RTAS0 => Some(6),
             RTAS1 => Some(7),
             RTAS2 => Some(8),
-            D0 => Some(14),
-            D1 => Some(15),
-            D2 => Some(16),
-            D3 => Some(17),
-            D4 => Some(18),
-            D5 => Some(19),
-            D6 => Some(20),
             _ => None,
         },
         _ => None,
@@ -1558,7 +1594,7 @@ fn unified_stage_fits(kind: UnifiedKind, visibility: D3D12_SHADER_VISIBILITY, tr
     let Some((_, max_dwords)) = unified_user_data_param(kind, visibility) else {
         return false;
     };
-    t.root_cbvs.is_empty()
+    t.root_cbvs.iter().all(|&s| unified_cbv_param(kind, visibility, s).is_some())
         && t.user_data_dwords() <= max_dwords
         && uses_canonical_samplers(translated)
         && t.root_srvs.iter().all(|&s| unified_srv_param(kind, visibility, s).is_some())
@@ -1902,6 +1938,11 @@ fn serialize_unified_root(kind: UnifiedKind) -> windows::core::Result<Vec<u8>> {
         },
         ShaderVisibility: vis,
     };
+    let direct_ty = if larp_shader::emit::direct_cbv() {
+        D3D12_ROOT_PARAMETER_TYPE_CBV
+    } else {
+        D3D12_ROOT_PARAMETER_TYPE_SRV
+    };
     let (params, root_kind): (Vec<D3D12_ROOT_PARAMETER1>, RootKind) = match kind {
         UnifiedKind::Mesh => (
             vec![
@@ -1913,13 +1954,13 @@ fn serialize_unified_root(kind: UnifiedKind) -> windows::core::Result<Vec<u8>> {
                 root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_STRIDES, D3D12_SHADER_VISIBILITY_ALL),
                 root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, 2, D3D12_SHADER_VISIBILITY_MESH),
                 root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, 3, D3D12_SHADER_VISIBILITY_MESH),
-                root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_DIRECT_BASE, D3D12_SHADER_VISIBILITY_MESH),
-                root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_DIRECT_BASE + 1, D3D12_SHADER_VISIBILITY_MESH),
-                root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_DIRECT_BASE + 2, D3D12_SHADER_VISIBILITY_MESH),
-                root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_DIRECT_BASE, D3D12_SHADER_VISIBILITY_PIXEL),
-                root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_DIRECT_BASE + 1, D3D12_SHADER_VISIBILITY_PIXEL),
-                root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_DIRECT_BASE + 2, D3D12_SHADER_VISIBILITY_PIXEL),
-                root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_DIRECT_BASE + 3, D3D12_SHADER_VISIBILITY_PIXEL),
+                root_desc(direct_ty, SLOT_DIRECT_BASE, D3D12_SHADER_VISIBILITY_MESH),
+                root_desc(direct_ty, SLOT_DIRECT_BASE + 1, D3D12_SHADER_VISIBILITY_MESH),
+                root_desc(direct_ty, SLOT_DIRECT_BASE + 2, D3D12_SHADER_VISIBILITY_MESH),
+                root_desc(direct_ty, SLOT_DIRECT_BASE, D3D12_SHADER_VISIBILITY_PIXEL),
+                root_desc(direct_ty, SLOT_DIRECT_BASE + 1, D3D12_SHADER_VISIBILITY_PIXEL),
+                root_desc(direct_ty, SLOT_DIRECT_BASE + 2, D3D12_SHADER_VISIBILITY_PIXEL),
+                root_desc(direct_ty, SLOT_DIRECT_BASE + 3, D3D12_SHADER_VISIBILITY_PIXEL),
             ],
             RootKind::Mesh,
         ),
@@ -1934,12 +1975,12 @@ fn serialize_unified_root(kind: UnifiedKind) -> windows::core::Result<Vec<u8>> {
                 root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, 2, D3D12_SHADER_VISIBILITY_VERTEX),
                 root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, 3, D3D12_SHADER_VISIBILITY_VERTEX),
                 root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, 0, D3D12_SHADER_VISIBILITY_VERTEX),
-                root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_DIRECT_BASE, D3D12_SHADER_VISIBILITY_VERTEX),
-                root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_DIRECT_BASE + 1, D3D12_SHADER_VISIBILITY_VERTEX),
-                root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_DIRECT_BASE, D3D12_SHADER_VISIBILITY_PIXEL),
-                root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_DIRECT_BASE + 1, D3D12_SHADER_VISIBILITY_PIXEL),
-                root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_DIRECT_BASE + 2, D3D12_SHADER_VISIBILITY_PIXEL),
-                root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_DIRECT_BASE + 3, D3D12_SHADER_VISIBILITY_PIXEL),
+                root_desc(direct_ty, SLOT_DIRECT_BASE, D3D12_SHADER_VISIBILITY_VERTEX),
+                root_desc(direct_ty, SLOT_DIRECT_BASE + 1, D3D12_SHADER_VISIBILITY_VERTEX),
+                root_desc(direct_ty, SLOT_DIRECT_BASE, D3D12_SHADER_VISIBILITY_PIXEL),
+                root_desc(direct_ty, SLOT_DIRECT_BASE + 1, D3D12_SHADER_VISIBILITY_PIXEL),
+                root_desc(direct_ty, SLOT_DIRECT_BASE + 2, D3D12_SHADER_VISIBILITY_PIXEL),
+                root_desc(direct_ty, SLOT_DIRECT_BASE + 3, D3D12_SHADER_VISIBILITY_PIXEL),
             ],
             RootKind::Vertex { has_gs: false },
         ),
@@ -1959,13 +2000,13 @@ fn serialize_unified_root(kind: UnifiedKind) -> windows::core::Result<Vec<u8>> {
                 root_desc(D3D12_ROOT_PARAMETER_TYPE_UAV, crate::rt::SLOT_INSTANCES + 1, D3D12_SHADER_VISIBILITY_ALL),
                 root_desc(D3D12_ROOT_PARAMETER_TYPE_UAV, SLOT_RT_COUNTS, D3D12_SHADER_VISIBILITY_ALL),
                 root_desc(D3D12_ROOT_PARAMETER_TYPE_UAV, crate::rt::SLOT_POOL, D3D12_SHADER_VISIBILITY_ALL),
-                root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_DIRECT_BASE, D3D12_SHADER_VISIBILITY_ALL),
-                root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_DIRECT_BASE + 1, D3D12_SHADER_VISIBILITY_ALL),
-                root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_DIRECT_BASE + 2, D3D12_SHADER_VISIBILITY_ALL),
-                root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_DIRECT_BASE + 3, D3D12_SHADER_VISIBILITY_ALL),
-                root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_DIRECT_BASE + 4, D3D12_SHADER_VISIBILITY_ALL),
-                root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_DIRECT_BASE + 5, D3D12_SHADER_VISIBILITY_ALL),
-                root_desc(D3D12_ROOT_PARAMETER_TYPE_SRV, SLOT_DIRECT_BASE + 6, D3D12_SHADER_VISIBILITY_ALL),
+                root_desc(direct_ty, SLOT_DIRECT_BASE, D3D12_SHADER_VISIBILITY_ALL),
+                root_desc(direct_ty, SLOT_DIRECT_BASE + 1, D3D12_SHADER_VISIBILITY_ALL),
+                root_desc(direct_ty, SLOT_DIRECT_BASE + 2, D3D12_SHADER_VISIBILITY_ALL),
+                root_desc(direct_ty, SLOT_DIRECT_BASE + 3, D3D12_SHADER_VISIBILITY_ALL),
+                root_desc(direct_ty, SLOT_DIRECT_BASE + 4, D3D12_SHADER_VISIBILITY_ALL),
+                root_desc(direct_ty, SLOT_DIRECT_BASE + 5, D3D12_SHADER_VISIBILITY_ALL),
+                root_desc(direct_ty, SLOT_DIRECT_BASE + 6, D3D12_SHADER_VISIBILITY_ALL),
             ],
             RootKind::Compute,
         ),
