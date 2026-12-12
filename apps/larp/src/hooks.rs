@@ -1499,12 +1499,28 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 /// holding it.
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+/// The address of the pool word the setters take from (`GlobalTables::pool`).
+static GLOBAL_TABLE_POOL: AtomicUsize = AtomicUsize::new(0);
 static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 larp_core::fast_tls! {
     /// This thread is inside a bind that holds the lock (a block's setter
     /// may bind another block).
     static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Waits until `word` is not 0, at most for `most`: how long it took.
+///
+/// For a thread of the title's that binds a global block while another is
+/// still in the render setup (seen once, 13 s into a start): its setter would
+/// take from a pool of no size and break. The bound is for a setup that is
+/// this thread's own, which no wait would see done.
+fn until_set(word: impl Fn() -> u64, most: std::time::Duration) -> std::time::Duration {
+    let began = std::time::Instant::now();
+    while word() == 0 && began.elapsed() < most {
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+    began.elapsed()
 }
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
@@ -1533,6 +1549,16 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
         && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
     if written || GLOBAL_TABLE_INSIDE.get() {
         return original(context, block);
+    }
+    // SAFETY: a word of the title's image, set by its render setup.
+    let pool = || unsafe { (GLOBAL_TABLE_POOL.load(Ordering::Relaxed) as *const u64).read_volatile() };
+    if pool() == 0 {
+        let waited = until_set(pool, std::time::Duration::from_secs(3));
+        tracing::info!(
+            waited_ms = waited.as_millis() as u64,
+            made = pool() != 0,
+            "global tables: a thread bound a block before the title had made its pools, and waited for them"
+        );
     }
     let held = match GLOBAL_TABLE_LOCK.try_lock() {
         Ok(held) => held,
@@ -1576,6 +1602,7 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
         return;
     };
     GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
+    GLOBAL_TABLE_POOL.store(base + tables.pool, Ordering::Relaxed);
     GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
     let binds = [
         ("desc_global_table_bind_gfx_q", global_table_bound_gfx as *const () as usize),
@@ -3086,6 +3113,18 @@ pub fn speech(blake3_hex: &str, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::{FENCE_WAIT_TIMEOUT_MS, fence_reached, map_upscaler_mode, should_report_audio_change};
+
+    #[test]
+    fn a_bind_waits_for_the_pools_and_not_for_ever() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+        let word = AtomicU64::new(0);
+        assert!(super::until_set(|| word.load(Ordering::Relaxed), Duration::from_millis(5)) >= Duration::from_millis(5));
+        // Set at the third look.
+        let looks = AtomicU64::new(0);
+        super::until_set(|| u64::from(looks.fetch_add(1, Ordering::Relaxed) >= 2), Duration::from_secs(60));
+        assert_eq!(looks.load(Ordering::Relaxed), 3);
+    }
     use std::sync::atomic::AtomicBool;
 
     #[test]

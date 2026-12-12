@@ -811,6 +811,11 @@ pub struct GlobalTables {
     /// block (bit 0: written this frame), and the number of blocks.
     pub written: usize,
     pub blocks: usize,
+    /// Offset in the image of the word of the pool a bind's setter takes its
+    /// constants from (the capacity in its high half, what is taken in the
+    /// low one): 0 until the title's render setup has made the pools, and a
+    /// setter that takes from it then breaks.
+    pub pool: usize,
 }
 
 /// What describes the title's descriptor tables to the layer
@@ -1638,6 +1643,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         ],
         written: 0x765_1190,
         blocks: 62,
+        pool: 0x77A_E348,
     }),
     descriptor_tables: Some(DescriptorTables {
         // Each begins with eight pushes and the frame's allocation; the
