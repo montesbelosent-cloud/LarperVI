@@ -140,11 +140,6 @@ mod gpu {
         0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
     }
 
-    /// VOP2 with a VGPR for source 1.
-    const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
-        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1ff)
-    }
-
     /// MUBUF `buffer_store_dword vdata, off, s[srsrc:srsrc+3], 0 offset:byte_off`.
     const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
         [
@@ -3003,7 +2998,7 @@ mod gpu {
         let input = [[0x3e00_3e00, 0x3c01_3c01, 0x8001_8001, 0]];
         let programs: [(&[u32], u32); 3] = [
             // v_mov_b32 v0, v3; v_fmac_f16 v0, v1, v2
-            (&[vop1(1, 0, vgpr(3)), vop2(0x36, 0, 2, vgpr(1))], 0x8001_3e02),
+            (&[vop1(1, 0, vgpr(3)), vop2(0x36, 0, vgpr(1), 2)], 0x8001_3e02),
             // v_fma_f16 v0, v1, v2, v3
             (&[0xd74b_0000, 0x040e_0501], 0x0000_3e02),
             // v_pk_fma_f16 v0, v1, v2, v3 op_sel_hi:[1,1,1]
@@ -3862,6 +3857,7 @@ mod gpu {
                 half_views: l.half_views,
                 half_accesses: l.half_accesses,
                 lds_meetings: l.lds_meetings,
+                direct_constants: l.direct_constants,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
             };
@@ -4789,6 +4785,7 @@ mod gpu {
             half_views: pl.half_views,
             half_accesses: pl.half_accesses,
             lds_meetings: pl.lds_meetings,
+            direct_constants: pl.direct_constants,
             constant_reads: pl.constant_reads,
             slot_views: pl.slot_views,
         };
@@ -5150,7 +5147,7 @@ mod gpu {
     #[test]
     fn native_fp16_keeps_conversion_rounding_and_nan_bits() {
         let nearest = build_native_fp16_cs(&[vop1(0x00a, 0, vgpr(1))]);
-        let toward_zero = build_native_fp16_cs(&[vop2(0x2f, 0, 2, vgpr(1))]);
+        let toward_zero = build_native_fp16_cs(&[vop2(0x2f, 0, vgpr(1), 2)]);
         // The shaders read the first two words. The last two carry the expected
         // nearest-even result and the expected packed toward-zero result.
         let cases = [
@@ -5211,10 +5208,10 @@ mod gpu {
 
         // Scalar ops: v_add_f16, v_sub_f16, v_subrev_f16, v_mul_f16
         let scalar_ops: [(&str, [u32; 1]); 4] = [
-            ("v_add_f16", [vop2(0x32, 0, 2, vgpr(1))]),
-            ("v_sub_f16", [vop2(0x33, 0, 2, vgpr(1))]),
-            ("v_subrev_f16", [vop2(0x34, 0, 2, vgpr(1))]),
-            ("v_mul_f16", [vop2(0x35, 0, 2, vgpr(1))]),
+            ("v_add_f16", [vop2(0x32, 0, vgpr(1), 2)]),
+            ("v_sub_f16", [vop2(0x33, 0, vgpr(1), 2)]),
+            ("v_subrev_f16", [vop2(0x34, 0, vgpr(1), 2)]),
+            ("v_mul_f16", [vop2(0x35, 0, vgpr(1), 2)]),
         ];
         // Packed ops: v_pk_add_f16, v_pk_mul_f16 (op_sel_hi:[1,1])
         let packed_ops: [(&str, [u32; 2]); 2] = [
@@ -5408,6 +5405,7 @@ mod gpu {
                 half_views: Vec::new(),
                 half_accesses: 0,
                 lds_meetings: [0, 0],
+                direct_constants: Vec::new(),
                 constant_reads: Vec::new(),
                 slot_views: Vec::new(),
             }
