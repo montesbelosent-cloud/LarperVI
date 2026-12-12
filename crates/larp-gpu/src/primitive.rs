@@ -189,7 +189,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod rect_tests {
     use super::expand_rects;
 
     #[test]

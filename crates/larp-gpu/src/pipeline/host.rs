@@ -2522,14 +2522,14 @@ mod direct_tests {
 
         let vs = shader("vertex", user_data(40), larp_shader::emit::host::stub_ps());
         let (params, _ranges, bound) =
-            bindings(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)]).expect("translated");
+            bindings(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)], false).expect("translated");
         assert_eq!(root_dwords(&params), 40 + 1);
         assert_eq!(bound.iter().map(|s| s.lists).collect::<Vec<_>>(), [false, true]);
         assert!(bound[1].plan.direct.is_empty() && bound[1].translated().host.root_srvs == [SLOT_TABLES]);
 
         let vs = shader("vertex", user_data(32), larp_shader::emit::host::stub_ps());
         let (params, _ranges, bound) =
-            bindings(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)]).expect("translated");
+            bindings(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)], false).expect("translated");
         assert_eq!(root_dwords(&params), 32 + 30);
         assert!(!bound[1].lists && bound[1].plan.direct.len() == 15);
     }

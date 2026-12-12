@@ -3274,6 +3274,7 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            lists: OnceLock::new(),
         })
     }
 
