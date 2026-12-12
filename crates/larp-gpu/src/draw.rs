@@ -2206,13 +2206,27 @@ fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, c
     true
 }
 
-/// Binds host address `gpu` (256-byte aligned) as the root CBV at `param`, or
+/// The alignment a root CBV's address needs here. D3D12 asks for 256 bytes. vkd3d-proton
+/// binds a root CBV as a pushed uniform buffer at the address's offset in its buffer,
+/// unrounded and unchecked (`d3d12_command_list_set_push_descriptor_info`), so under Wine
+/// Vulkan's `minUniformBufferOffsetAlignment` holds: 64 bytes on every NVIDIA GPU that
+/// runs D3D12 feature level 12_0 or later. The title places constants on 16 bytes, so
+/// each stricter step is a copy for views that lie on less.
+fn root_cbv_alignment() -> u64 {
+    static ALIGNMENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ALIGNMENT.get_or_init(|| {
+        let relaxed = crate::host::on_wine() && crate::host::host().is_some_and(|h| h.is_discrete_nvidia());
+        if relaxed { 64 } else { 256 }
+    })
+}
+
+/// Binds host address `gpu` (on [`root_cbv_alignment`]) as the root CBV at `param`, or
 /// with none the buffer of zeros (`crate::shadow::zeros`).
 fn root_cbv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
     let Some(gpu) = gpu.or_else(crate::shadow::zeros) else {
         return false;
     };
-    // SAFETY: an open list; the address is 256-byte aligned in a buffer the
+    // SAFETY: an open list; the address is aligned as the host asks, in a buffer the
     // list holds, or in the buffer of zeros, which lives as long as the process.
     unsafe { sent.set(list, compute, param, Arg::Cbv, gpu) };
     true
@@ -4277,14 +4291,16 @@ impl State {
             Constants::Copied(buffer, offset) => (buffer, offset, None),
         };
         let end = u64::from(d.end);
-        // `cbufferLoadLegacy` reads full 16-byte rows, and D3D12 Root CBVs require 256-byte alignment.
+        // `cbufferLoadLegacy` reads full 16-byte rows, and a root CBV needs [`root_cbv_alignment`].
         let need = if cbv { end.next_multiple_of(16) } else { end };
         // SAFETY: a live buffer.
         let (width, gpu) = unsafe { (buffer.GetDesc().Width, buffer.GetGPUVirtualAddress()) };
-        if need <= constants_in_place(width, offset, filled) && (!cbv || (gpu + offset).is_multiple_of(256)) {
-            return Some(gpu + offset);
+        let fits = need <= constants_in_place(width, offset, filled);
+        let at = gpu + offset;
+        if fits && (!cbv || at.is_multiple_of(root_cbv_alignment())) {
+            return Some(at);
         }
-        // Read past those (or off 256 bytes for a root CBV): its bytes, then zeros, in the
+        // Read past those (or not aligned for a root CBV): its bytes, then zeros, in the
         // list's 256-byte-aligned scratch memory, filled from title memory as `table_constants`
         // fills at the last (bytes on the card come here only past their buffer's end).
         once!("table constant view: its root SRV is read past what a list read in place, it is copied");

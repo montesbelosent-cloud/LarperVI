@@ -14699,8 +14699,12 @@ impl HostList {
             // steps of ours): most steps are refreshes and shader-write
             // declarations, 14,000 a frame, and a clock read each was part
             // of a run's 2.3% of the submitting thread in the clock.
-            let started = matches!(step, Step::Copy(..) | Step::Fill(..) | Step::Run(_) | Step::Host(_) | Step::HostRead(..))
-                .then(std::time::Instant::now);
+            // Fills from the fed heap aren't either: some 2,700 a frame of 200 bytes each
+            // (direct constants not aligned for a root CBV, `State::direct_place`).
+            let fed_fill = matches!(step, &Step::Fill(_, src, len, _) if crate::heapfeed::holds(src as u64, len as u64));
+            let started = (!fed_fill
+                && matches!(step, Step::Copy(..) | Step::Fill(..) | Step::Run(_) | Step::Host(_) | Step::HostRead(..)))
+            .then(std::time::Instant::now);
             let since = || started.map_or(0, |s| s.elapsed().as_micros() as u64);
             let copied = match step {
                 &Step::Copy(dst, src, len, made) => {
@@ -14762,6 +14766,15 @@ impl HostList {
                         FILL_LATE[4].fetch_add(len as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
                         crate::safecopy::count_step(made, crate::safecopy::how::CARD, len);
+                        continue;
+                    }
+                    // The fed heap's memory stays committed and shown for the run
+                    // (`crate::safecopy::copy_known`): read with no hold on its mapping and no
+                    // look at its views. A failed read goes on to the kernel below.
+                    if fed_fill && crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len) {
+                        #[cfg(feature = "diagnostics")]
+                        crate::safecopy::count_step(made, crate::safecopy::how::HEAPS, len);
+                        PREPARING[1].fetch_add(len as u64, Ordering::Relaxed);
                         continue;
                     }
                     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Steps);
