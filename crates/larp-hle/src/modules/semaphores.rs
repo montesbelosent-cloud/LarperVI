@@ -1,0 +1,472 @@
+//! The title's semaphores, kept in its own memory instead of the host's
+//! kernel (`LARP_USER_SEMAPHORES=1`; off by default).
+//!
+//! The title's job workers sleep on semaphores and are posted thousands of
+//! times a frame. Each of those calls enters the kernel on Windows. Under a
+//! Wine with neither ntsync nor fsync it is a request to the wine server,
+//! which answers all threads one after the other from a single thread, so
+//! the workers of a frame stand in line there.
+//!
+//! A semaphore here is a word that holds its count. A wait takes one from
+//! it, or sleeps on the word's address; a post adds to it and wakes as many
+//! sleepers as it has posted for. The title still gets a handle of the
+//! host's: its value finds the slot, and the host's semaphore behind it
+//! takes the count over ([`Slot::hand_over`]) at the first call that only
+//! the host can answer, a wait for several objects or an alertable one.
+//!
+//! One thing differs from the host's: a thread that comes by while a woken
+//! one is still on its way may take the count first, and the woken one
+//! sleeps on. Every post is still taken by exactly one wait.
+#![allow(non_snake_case)]
+
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{
+    CloseHandle as host_close_handle, ERROR_INVALID_PARAMETER, ERROR_TOO_MANY_POSTS, GetLastError, HANDLE,
+    SetLastError, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::System::Threading::{
+    CreateSemaphoreExW as host_create_semaphore_ex, INFINITE, ReleaseSemaphore as host_release_semaphore,
+    WaitForMultipleObjects as host_wait_for_multiple_objects, WaitOnAddress, WakeByAddressAll, WakeByAddressSingle,
+};
+
+use crate::{HleExport, hle_export};
+
+/// Whether the title's semaphores are kept here.
+pub(super) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_USER_SEMAPHORES"))
+}
+
+/// Set in a slot's word while the semaphore is kept here; the other bits are
+/// its count then. A word of 0 is a handle that is the host's alone.
+const OURS: u32 = 1 << 31;
+
+/// What a semaphore made by `CreateSemaphoreW` lets its handle do.
+const SEMAPHORE_ALL_ACCESS: u32 = 0x001F_0003;
+
+/// One semaphore, on a cache line of its own: the handles of two that are
+/// made together are neighbours.
+#[repr(align(64))]
+struct Slot {
+    /// [`OURS`] and the count. All of a semaphore's state that decides
+    /// anything is in this word, so each change is one exchange of it.
+    word: AtomicU32,
+    /// Threads asleep on the word, or about to be.
+    sleeping: AtomicU32,
+    /// The count's maximum.
+    most: AtomicU32,
+}
+
+/// What [`Slot::post`] refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refused {
+    /// A count that is not positive.
+    Count,
+    /// The post would take the count past its maximum.
+    Full,
+}
+
+impl Slot {
+    const fn new() -> Self {
+        Slot { word: AtomicU32::new(0), sleeping: AtomicU32::new(0), most: AtomicU32::new(0) }
+    }
+
+    fn address(&self) -> *const c_void {
+        self.word.as_ptr().cast_const().cast()
+    }
+
+    fn ours(&self) -> bool {
+        self.word.load(Ordering::Acquire) & OURS != 0
+    }
+
+    /// The semaphore is kept here from now on. Its handle is new: no thread
+    /// uses it yet.
+    fn adopt(&self, count: u32, most: u32) {
+        self.most.store(most, Ordering::Relaxed);
+        self.word.store(OURS | count, Ordering::Release);
+    }
+
+    /// Takes one from the count: `Some(false)` if there is none, `None` if
+    /// the semaphore is the host's.
+    fn take(&self) -> Option<bool> {
+        let mut word = self.word.load(Ordering::Acquire);
+        loop {
+            if word & OURS == 0 {
+                return None;
+            }
+            if word == OURS {
+                return Some(false);
+            }
+            // Sequentially consistent, as the post's: see `post`.
+            match self.word.compare_exchange_weak(word, word - 1, Ordering::SeqCst, Ordering::Acquire) {
+                Ok(_) => return Some(true),
+                Err(now) => word = now,
+            }
+        }
+    }
+
+    /// Takes one from the count, sleeping until there is one or `timeout_ms`
+    /// is over (`Some(false)`); `None` if the semaphore is the host's, or
+    /// becomes the host's meanwhile.
+    fn wait(&self, timeout_ms: u32) -> Option<bool> {
+        match self.take()? {
+            true => return Some(true),
+            false if timeout_ms == 0 => return Some(false),
+            false => {}
+        }
+        let until = (timeout_ms != INFINITE).then(|| Instant::now() + Duration::from_millis(timeout_ms.into()));
+        // Said before the count is looked at again: either that look sees a
+        // post, or the post sees this sleeper (`post` does both the other
+        // way around, and all four are in one order).
+        self.sleeping.fetch_add(1, Ordering::SeqCst);
+        let got = loop {
+            match self.take() {
+                Some(false) => {}
+                got => break got,
+            }
+            let left = match until.map(|until| until.saturating_duration_since(Instant::now())) {
+                None => INFINITE,
+                Some(Duration::ZERO) => break Some(false),
+                // Rounded up: a sleep of 0 ms would be a spin.
+                Some(left) => left.as_micros().div_ceil(1000) as u32,
+            };
+            // SAFETY: the slots are static. Sleeps only while the word is
+            // exactly a count of 0 kept here.
+            unsafe { WaitOnAddress(self.address(), ptr::from_ref(&OURS).cast(), size_of::<u32>(), left) };
+        };
+        self.sleeping.fetch_sub(1, Ordering::SeqCst);
+        got
+    }
+
+    /// Adds `count` and wakes the sleepers it is enough for; the count
+    /// before. `None` if the semaphore is the host's.
+    fn post(&self, count: i32) -> Option<Result<i32, Refused>> {
+        let mut word = self.word.load(Ordering::Acquire);
+        let before = loop {
+            if word & OURS == 0 {
+                return None;
+            }
+            let before = word & !OURS;
+            let Some(more) = u32::try_from(count).ok().filter(|&more| more != 0) else {
+                return Some(Err(Refused::Count));
+            };
+            if more > self.most.load(Ordering::Relaxed).saturating_sub(before) {
+                return Some(Err(Refused::Full));
+            }
+            match self.word.compare_exchange_weak(word, word + more, Ordering::SeqCst, Ordering::Acquire) {
+                Ok(_) => break before,
+                Err(now) => word = now,
+            }
+        };
+        let sleeping = self.sleeping.load(Ordering::SeqCst);
+        if sleeping != 0 && sleeping <= count as u32 {
+            // SAFETY: the address is only a key.
+            unsafe { WakeByAddressAll(self.address()) };
+        } else if sleeping != 0 {
+            for _ in 0..count {
+                // SAFETY: as above.
+                unsafe { WakeByAddressSingle(self.address()) };
+            }
+        }
+        Some(Ok(before as i32))
+    }
+
+    /// The semaphore is the host's from now on: its threads go to the host's
+    /// object. The count it had, for that object, if it was kept here.
+    fn hand_over(&self) -> Option<u32> {
+        if !self.ours() {
+            return None;
+        }
+        let word = self.word.swap(0, Ordering::SeqCst);
+        // SAFETY: the address is only a key.
+        unsafe { WakeByAddressAll(self.address()) };
+        (word & OURS != 0).then_some(word & !OURS)
+    }
+}
+
+/// How many handles have a slot: the host counts them up from 4 in steps of
+/// 4 and reuses closed ones. One past the last is the host's alone, as if
+/// the option were off.
+const SLOTS: usize = 1 << 15;
+
+/// The slots by handle. Zeroed memory: a page is committed at its first use.
+static TABLE: [Slot; SLOTS] = [const { Slot::new() }; SLOTS];
+
+/// The slot of `handle`, if a handle of its value has one.
+fn slot(handle: HANDLE) -> Option<&'static Slot> {
+    let value = handle as usize;
+    if value & 3 != 0 {
+        return None;
+    }
+    TABLE.get(value >> 2)
+}
+
+/// The slot of `handle`, if it is a semaphore kept here.
+fn kept(handle: HANDLE) -> Option<&'static Slot> {
+    slot(handle).filter(|slot| slot.ours())
+}
+
+/// `WaitForSingleObject` for a semaphore kept here; `None` for any other
+/// handle, which is the host's to wait for.
+pub(super) fn wait(handle: HANDLE, timeout_ms: u32) -> Option<u32> {
+    let slot = kept(handle)?;
+    // The sleep may change the thread's last error; the host's wait does not
+    // unless it fails.
+    // SAFETY: plain reads and writes of this thread's last error.
+    let error = unsafe { GetLastError() };
+    let got = slot.wait(timeout_ms);
+    unsafe { SetLastError(error) };
+    got.map(|got| if got { WAIT_OBJECT_0 } else { WAIT_TIMEOUT })
+}
+
+/// Gives the semaphore `handle` to the host, if it was kept here: the call
+/// that follows is one only the host can answer.
+pub(super) fn hand_over(handle: HANDLE) {
+    let Some(count) = kept(handle).and_then(Slot::hand_over) else { return };
+    tracing::debug!(?handle, count, "semaphores: the host's from here on");
+    if count != 0 {
+        // SAFETY: the title's handle, with the count its semaphore has.
+        unsafe { host_release_semaphore(handle, count as i32, ptr::null_mut()) };
+    }
+}
+
+extern "system" fn CreateSemaphoreExW(
+    attributes: *const SECURITY_ATTRIBUTES,
+    initial: i32,
+    most: i32,
+    name: *const u16,
+    flags: u32,
+    access: u32,
+) -> HANDLE {
+    // A name may be another process's, or opened again under another handle.
+    let keep = name.is_null() && most > 0 && (0..=most).contains(&initial);
+    // The host's object holds no count while the semaphore is kept here.
+    let count = if keep { 0 } else { initial };
+    // SAFETY: the title's arguments but for the count.
+    let handle = unsafe { host_create_semaphore_ex(attributes, count, most, name, flags, access) };
+    if !keep || handle.is_null() {
+        return handle;
+    }
+    match slot(handle) {
+        Some(slot) => slot.adopt(initial as u32, most as u32),
+        None if initial != 0 => {
+            // SAFETY: the semaphore made above, which nobody else has yet.
+            unsafe { host_release_semaphore(handle, initial, ptr::null_mut()) };
+        }
+        None => {}
+    }
+    handle
+}
+
+extern "system" fn CreateSemaphoreW(
+    attributes: *const SECURITY_ATTRIBUTES,
+    initial: i32,
+    most: i32,
+    name: *const u16,
+) -> HANDLE {
+    CreateSemaphoreExW(attributes, initial, most, name, 0, SEMAPHORE_ALL_ACCESS)
+}
+
+extern "system" fn ReleaseSemaphore(handle: HANDLE, count: i32, previous: *mut i32) -> i32 {
+    let error = match kept(handle).and_then(|slot| slot.post(count)) {
+        Some(Ok(before)) => {
+            if !previous.is_null() {
+                // SAFETY: checked non-null; the title's place for the count.
+                unsafe { previous.write(before) };
+            }
+            return 1;
+        }
+        Some(Err(Refused::Count)) => ERROR_INVALID_PARAMETER,
+        Some(Err(Refused::Full)) => ERROR_TOO_MANY_POSTS,
+        // SAFETY: the title's arguments, for an object of the host's.
+        None => return unsafe { host_release_semaphore(handle, count, previous) },
+    };
+    // SAFETY: plain write of this thread's last error.
+    unsafe { SetLastError(error) };
+    0
+}
+
+extern "system" fn WaitForMultipleObjects(count: u32, handles: *const HANDLE, all: i32, timeout_ms: u32) -> u32 {
+    if !handles.is_null() {
+        for at in 0..(count as usize).min(64) {
+            // SAFETY: the title passes `count` handles, 64 at most.
+            hand_over(unsafe { handles.add(at).read() });
+        }
+    }
+    // SAFETY: the title's arguments.
+    unsafe { host_wait_for_multiple_objects(count, handles, all, timeout_ms) }
+}
+
+extern "system" fn CloseHandle(handle: HANDLE) -> i32 {
+    // Before the close: the host may give the value to another object at
+    // once, whose semaphore this would undo.
+    if let Some(slot) = kept(handle) {
+        slot.hand_over();
+    }
+    // SAFETY: the title's argument.
+    unsafe { host_close_handle(handle) }
+}
+
+/// The calls this takes over, besides the waits for one object, which
+/// [`super::waits`] has already.
+pub(super) fn exports() -> Vec<HleExport> {
+    vec![
+        hle_export!(CreateSemaphoreExW),
+        hle_export!(CreateSemaphoreW),
+        hle_export!(ReleaseSemaphore),
+        hle_export!(WaitForMultipleObjects),
+        hle_export!(CloseHandle),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::thread;
+
+    use windows_sys::Win32::System::Threading::WaitForSingleObject as host_wait;
+
+    use super::*;
+
+    /// A semaphore as the title makes its own.
+    fn made(initial: i32, most: i32) -> HANDLE {
+        let handle = CreateSemaphoreExW(ptr::null(), initial, most, ptr::null(), 0, 0x10_0002);
+        assert!(!handle.is_null());
+        assert!(kept(handle).is_some(), "{handle:?} is not kept here");
+        handle
+    }
+
+    #[test]
+    fn counts_posts_and_waits_as_the_host_does() {
+        let handle = made(2, 3);
+        assert_eq!(wait(handle, 0), Some(WAIT_OBJECT_0));
+        assert_eq!(wait(handle, INFINITE), Some(WAIT_OBJECT_0));
+        assert_eq!(wait(handle, 0), Some(WAIT_TIMEOUT));
+        let mut before = -1;
+        assert_eq!(ReleaseSemaphore(handle, 2, &mut before), 1);
+        assert_eq!(before, 0);
+        assert_eq!(ReleaseSemaphore(handle, 1, &mut before), 1);
+        assert_eq!(before, 2);
+        assert_eq!(CloseHandle(handle), 1);
+        assert!(kept(handle).is_none());
+    }
+
+    #[test]
+    fn refuses_what_the_host_refuses() {
+        let handle = made(1, 2);
+        // SAFETY: reads of this thread's last error.
+        assert_eq!((ReleaseSemaphore(handle, 2, ptr::null_mut()), unsafe { GetLastError() }), (0, ERROR_TOO_MANY_POSTS));
+        assert_eq!((ReleaseSemaphore(handle, 0, ptr::null_mut()), unsafe { GetLastError() }), (0, ERROR_INVALID_PARAMETER));
+        // Neither changed the count.
+        assert_eq!(wait(handle, 0), Some(WAIT_OBJECT_0));
+        assert_eq!(wait(handle, 0), Some(WAIT_TIMEOUT));
+        CloseHandle(handle);
+    }
+
+    #[test]
+    fn a_wait_ends_at_its_time_and_keeps_the_last_error() {
+        let handle = made(0, 1);
+        let began = Instant::now();
+        // SAFETY: this thread's last error.
+        unsafe { SetLastError(1234) };
+        assert_eq!(wait(handle, 20), Some(WAIT_TIMEOUT));
+        assert_eq!(unsafe { GetLastError() }, 1234);
+        assert!(began.elapsed() >= Duration::from_millis(19), "{:?}", began.elapsed());
+        assert_eq!(kept(handle).unwrap().sleeping.load(Ordering::SeqCst), 0);
+        CloseHandle(handle);
+    }
+
+    #[test]
+    fn every_post_is_taken_once_and_every_sleeper_comes_back() {
+        const WORKERS: usize = 8;
+        const POSTS: usize = 20_000;
+        let jobs = made(0, 0x7fff) as usize;
+        let done = made(0, 0x7fff) as usize;
+        let taken = Arc::new(AtomicUsize::new(0));
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|_| {
+                let taken = taken.clone();
+                thread::spawn(move || {
+                    loop {
+                        assert_eq!(wait(jobs as HANDLE, INFINITE), Some(WAIT_OBJECT_0));
+                        // The last posts tell the workers to stop.
+                        if taken.fetch_add(1, Ordering::SeqCst) >= POSTS {
+                            break;
+                        }
+                        assert_eq!(ReleaseSemaphore(done as HANDLE, 1, ptr::null_mut()), 1);
+                    }
+                })
+            })
+            .collect();
+        let mut posted = 0;
+        while posted < POSTS {
+            // Posts for one, for some and for all of the workers; each batch
+            // is waited for, so that the workers sleep in between.
+            let batch = [1, 3, WORKERS, 2 * WORKERS][posted % 4].min(POSTS - posted);
+            assert_eq!(ReleaseSemaphore(jobs as HANDLE, batch as i32, ptr::null_mut()), 1);
+            for _ in 0..batch {
+                assert_eq!(wait(done as HANDLE, 20_000), Some(WAIT_OBJECT_0), "a post was lost after {posted}");
+            }
+            posted += batch;
+        }
+        assert_eq!(ReleaseSemaphore(jobs as HANDLE, WORKERS as i32, ptr::null_mut()), 1);
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert_eq!(taken.load(Ordering::SeqCst), POSTS + WORKERS);
+        for handle in [jobs, done] {
+            assert_eq!(wait(handle as HANDLE, 0), Some(WAIT_TIMEOUT));
+            CloseHandle(handle as HANDLE);
+        }
+    }
+
+    #[test]
+    fn the_host_takes_over_the_count_and_the_sleepers() {
+        let handle = made(2, 0x7fff);
+        let two = [handle, handle];
+        // The host refuses the same handle twice, but asks for the count first.
+        WaitForMultipleObjects(1, two.as_ptr(), 1, 0);
+        assert!(kept(handle).is_none());
+        // One was taken by the wait above, one is left, with the host.
+        // SAFETY: waits for and closes this test's handles.
+        assert_eq!(wait(handle, 0), None);
+        assert_eq!(unsafe { host_wait(handle, 0) }, WAIT_OBJECT_0);
+        assert_eq!(unsafe { host_wait(handle, 0) }, WAIT_TIMEOUT);
+        assert_eq!(ReleaseSemaphore(handle, 1, ptr::null_mut()), 1);
+        assert_eq!(unsafe { host_wait(handle, 0) }, WAIT_OBJECT_0);
+        CloseHandle(handle);
+
+        // A thread that slept here goes to the host with its wait.
+        let handle = made(0, 1) as usize;
+        let sleeper = thread::spawn(move || wait(handle as HANDLE, INFINITE));
+        while slot(handle as HANDLE).unwrap().sleeping.load(Ordering::SeqCst) == 0 {
+            thread::yield_now();
+        }
+        hand_over(handle as HANDLE);
+        assert_eq!(sleeper.join().unwrap(), None);
+        CloseHandle(handle as HANDLE);
+    }
+
+    #[test]
+    fn other_handles_and_named_semaphores_are_the_hosts() {
+        let name: Vec<u16> = "larp-test-semaphore\0".encode_utf16().collect();
+        let handle = CreateSemaphoreExW(ptr::null(), 1, 1, name.as_ptr(), 0, SEMAPHORE_ALL_ACCESS);
+        assert!(!handle.is_null());
+        assert_eq!(wait(handle, 0), None);
+        // SAFETY: a wait for this test's semaphore, which has its count.
+        assert_eq!(unsafe { host_wait(handle, 0) }, WAIT_OBJECT_0);
+        assert_eq!(ReleaseSemaphore(handle, 1, ptr::null_mut()), 1);
+        CloseHandle(handle);
+        // This process and this thread, and no handle.
+        for value in [-1isize, -2, 0, 5] {
+            assert_eq!(wait(value as HANDLE, 0), None);
+        }
+    }
+}

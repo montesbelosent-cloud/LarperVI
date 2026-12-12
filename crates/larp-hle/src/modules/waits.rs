@@ -5,6 +5,9 @@
 //!
 //! The optional `LARP_WAIT_SPIN_US` setting lets all title-imported non-alertable single-object waits poll briefly
 //! before blocking; it has no caller-RVA filter. It is off by default; see the FAQ before enabling it.
+//!
+//! A wait for a semaphore of the title's goes to [`super::semaphores`] first, which keeps them when
+//! `LARP_USER_SEMAPHORES` is on.
 #![allow(non_snake_case)]
 
 use std::hint::spin_loop;
@@ -17,6 +20,7 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObjectEx as host_wait_for_single_object_ex,
 };
 
+use super::semaphores;
 use crate::{HleModule, hle_export, runtime};
 
 /// `Sleep(ms)`: the return address is the place, and it is on the stack
@@ -148,6 +152,9 @@ fn wait_ex_with_spin(
 
 /// The title's WaitForSingleObject, with the optional poll-before-block path.
 extern "system" fn WaitForSingleObject(handle: HANDLE, timeout_ms: u32) -> u32 {
+    if let Some(status) = semaphores::wait(handle, timeout_ms) {
+        return status;
+    }
     wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
         host_wait_for_single_object(handle, timeout)
     })
@@ -155,6 +162,12 @@ extern "system" fn WaitForSingleObject(handle: HANDLE, timeout_ms: u32) -> u32 {
 
 /// The title's WaitForSingleObjectEx; alertable waits are never polled.
 extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alertable: i32) -> u32 {
+    if alertable != 0 {
+        // Only the host's wait runs the thread's asynchronous calls.
+        semaphores::hand_over(handle);
+    } else if let Some(status) = semaphores::wait(handle, timeout_ms) {
+        return status;
+    }
     wait_ex_with_spin(
         timeout_ms,
         wait_spin_us(),
@@ -167,14 +180,18 @@ pub(crate) fn module() -> HleModule {
     let mut exports = vec![hle_export!(Sleep)];
     // Do not install wait hooks at all unless explicitly enabled. The default
     // path therefore adds no per-wait branch or atomic read.
-    if wait_spin_us() != 0 {
+    if wait_spin_us() != 0 || semaphores::on() {
         exports.push(hle_export!(WaitForSingleObject));
         exports.push(hle_export!(WaitForSingleObjectEx));
+    }
+    if semaphores::on() {
+        tracing::info!("the title's semaphores are kept in its own memory (LARP_USER_SEMAPHORES)");
+        exports.extend(semaphores::exports());
     }
 
     HleModule {
         name: "waits",
-        dlls: &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-synch-*"],
+        dlls: &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-synch-*", "api-ms-win-core-handle-*"],
         exports,
     }
 }
