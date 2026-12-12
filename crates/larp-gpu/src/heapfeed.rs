@@ -1298,8 +1298,12 @@ pub fn written(address: usize, len: usize, event: Event) {
 static DIRECT: OnceLock<Direct> = OnceLock::new();
 
 /// The heap's title range in stripes of `1 << STRIPE_SHIFT` bytes, each
-/// taken by the stripe lock its number modulo [`STRIPES`] names.
-const STRIPE_SHIFT: u32 = 10;
+/// taken by the stripe lock its number modulo [`STRIPES`] names. Each stripe a
+/// range meets takes a lock and drains the CPU's write-combining buffers (the
+/// fence behind its piece), so the stripes are wide. Measured on the title: at
+/// 1 KiB these writes took about 12 ms of CPU a frame over all threads, at
+/// 64 KiB about 7.
+const STRIPE_SHIFT: u32 = 16;
 const STRIPES: usize = 1024;
 
 #[repr(align(64))]
