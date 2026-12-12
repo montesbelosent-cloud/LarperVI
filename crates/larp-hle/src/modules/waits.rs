@@ -6,8 +6,8 @@
 //! The optional `LARP_WAIT_SPIN_US` setting lets all title-imported non-alertable single-object waits poll briefly
 //! before blocking; it has no caller-RVA filter. It is off by default; see the FAQ before enabling it.
 //!
-//! A wait for a semaphore of the title's goes to [`super::semaphores`] first, which keeps them when
-//! `LARP_USER_SEMAPHORES` is on.
+//! A wait for a semaphore or an event of the title's goes to [`super::semaphores`] first, which keeps them when
+//! `LARP_USER_EVENTS` is on.
 #![allow(non_snake_case)]
 
 use std::hint::spin_loop;
@@ -185,7 +185,7 @@ pub(crate) fn module() -> HleModule {
         exports.push(hle_export!(WaitForSingleObjectEx));
     }
     if semaphores::on() {
-        tracing::info!("the title's semaphores are kept in its own memory (LARP_USER_SEMAPHORES)");
+        tracing::info!("the title's semaphores and auto-reset events are kept in its own memory (LARP_USER_EVENTS)");
         exports.extend(semaphores::exports());
     }
 
